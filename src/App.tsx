@@ -1,6 +1,7 @@
 ﻿import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -455,20 +456,38 @@ const renameMapKey = <Value,>(
  * only for the click that focused the field; later clicks still position the caret normally.
  */
 const selectAllOnFocusProps = {
-  onFocus: (event: ReactFocusEvent<HTMLInputElement>) => {
+  onFocus: (event: ReactFocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     event.currentTarget.select();
   },
-  onMouseDown: (event: ReactMouseEvent<HTMLInputElement>) => {
+  onMouseDown: (
+    event: ReactMouseEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ) => {
     if (document.activeElement !== event.currentTarget) {
       event.currentTarget.dataset.selectOnMouseUp = "true";
     }
   },
-  onMouseUp: (event: ReactMouseEvent<HTMLInputElement>) => {
+  onMouseUp: (
+    event: ReactMouseEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ) => {
     if (event.currentTarget.dataset.selectOnMouseUp) {
       delete event.currentTarget.dataset.selectOnMouseUp;
       event.preventDefault();
     }
   },
+};
+
+/**
+ * Sizes a textarea to fit its text, so a long description is shown in full instead of scrolling. The CSS
+ * max-height still applies, and the box scrolls beyond it.
+ * @param textarea - The textarea to size.
+ */
+const fitTextareaToContent = (textarea: HTMLTextAreaElement) => {
+  // Measure without a scrollbar: while collapsed, one would narrow the box and add a wrapped line.
+  textarea.style.overflowY = "hidden";
+  textarea.style.height = "auto";
+  const borders = textarea.offsetHeight - textarea.clientHeight;
+  textarea.style.height = `${textarea.scrollHeight + borders}px`;
+  textarea.style.overflowY = "";
 };
 
 /**
@@ -1108,7 +1127,7 @@ function App() {
   const dayInputRef = useRef<HTMLInputElement | null>(null);
   const yearInputRef = useRef<HTMLInputElement | null>(null);
   const dateSegmentsRef = useRef(dateSegments);
-  const descriptionInputRef = useRef<HTMLInputElement | null>(null);
+  const descriptionInputRef = useRef<HTMLTextAreaElement | null>(null);
   // AI descriptions: settings live in this browser only, and the browser calls the user's model server.
   const [aiSettings, setAiSettings] = useState<AiSettings>(() => {
     try {
@@ -1448,6 +1467,35 @@ function App() {
     hasUserChangedRef.current = true;
     editRevisionRef.current += 1;
   }, []);
+
+  /**
+   * Grows or shrinks the Description box to fit its text, whenever the text or the shown photo changes and
+   * when the window is resized (which changes where lines wrap).
+   */
+  useLayoutEffect(() => {
+    const textarea = descriptionInputRef.current;
+    if (textarea) {
+      fitTextareaToContent(textarea);
+    }
+  }, [metadata.description, selectedPair?.id, viewMode]);
+
+  // Refit whenever the box's width changes (window resizes and the column's width animation), since that
+  // changes where lines wrap. Height-only changes, including our own, are ignored.
+  useEffect(() => {
+    const textarea = descriptionInputRef.current;
+    if (!textarea || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    let lastWidth = textarea.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (textarea.clientWidth !== lastWidth) {
+        lastWidth = textarea.clientWidth;
+        fitTextareaToContent(textarea);
+      }
+    });
+    observer.observe(textarea);
+    return () => observer.disconnect();
+  }, [viewMode, selectedPair?.id]);
 
   /**
    * Keeps the selected pair's id in a ref, so background saves can tell whether their pair is still shown.
@@ -2595,9 +2643,14 @@ function App() {
    * @param event - The React keyboard event containing the key pressed.
    */
   const handleDescriptionKeyDown = async (
-    event: ReactKeyboardEvent<HTMLInputElement>,
+    event: ReactKeyboardEvent<HTMLTextAreaElement>,
   ) => {
-    if (event.key !== "Enter") {
+    // Shift+Enter adds a line break; Enter (outside IME composition) moves on, as before.
+    if (
+      event.key !== "Enter" ||
+      event.shiftKey ||
+      event.nativeEvent.isComposing
+    ) {
       return;
     }
 
@@ -3941,9 +3994,9 @@ function App() {
 
                   <label className="metadata-description">
                     Description
-                    <input
+                    <textarea
                       ref={descriptionInputRef}
-                      type="text"
+                      rows={1}
                       value={metadata.description}
                       {...selectAllOnFocusProps}
                       onChange={(event) =>

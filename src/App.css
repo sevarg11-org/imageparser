@@ -550,7 +550,14 @@
     minmax(170px, 210px) minmax(280px, 1.3fr) minmax(280px, 1fr)
     auto;
   gap: 14px;
-  align-items: end;
+  /* Top-aligned, so the fields stay in line while the description grows downward. */
+  align-items: start;
+}
+
+/* Unlabeled controls in the row start level with the first line of the labeled fields. */
+.metadata-grid > .ai-describe,
+.metadata-grid > .do-not-upload {
+  padding-top: calc(1lh + 8px);
 }
 
 .metadata-panel label {
@@ -566,6 +573,16 @@
   transition:
     width 0.2s ease-out,
     min-width 0.2s ease-out;
+}
+
+/* The description grows with its text (sized in App.tsx) instead of scrolling sideways, up to about 8 lines. */
+.metadata-panel .metadata-description textarea {
+  display: block;
+  min-height: 0;
+  max-height: calc(8lh + 1.6rem + 2px);
+  line-height: 1.4;
+  overflow-y: auto;
+  resize: none;
 }
 
 .metadata-date {
@@ -1185,7 +1202,6 @@
 .ai-describe {
   display: grid;
   gap: 6px;
-  margin-top: -4px;
 }
 
 .ai-describe-actions {
