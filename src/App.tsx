@@ -1,6 +1,7 @@
 ﻿import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -48,9 +49,26 @@ import {
   type ImageFilter,
 } from "./imageFilters";
 import { AddTagsModal } from "./AddTagsModal";
+import { AiSettingsDialog } from "./AiSettingsDialog";
+import {
+  AiDescribeError,
+  analyzeImage,
+  imageUrlToJpegDataUrl,
+  isAiConfigured,
+  loadAiSettings,
+  saveAiSettings,
+  type AiLocationSuggestion,
+  type AiSettings,
+  type AiTask,
+} from "./aiDescribe";
 import AlbumCombobox from "./AlbumCombobox";
 import LocationPicker from "./LocationPicker";
-import type { Place, PlaceLocation } from "./placeTypes";
+import {
+  describePlace,
+  toPlaceLocation,
+  type Place,
+  type PlaceLocation,
+} from "./placeTypes";
 import { SetLocationModal } from "./SetLocationModal";
 import { SetFolderDateModal } from "./SetFolderDateModal";
 import { ThumbnailGrid } from "./ThumbnailGrid";
@@ -439,20 +457,38 @@ const renameMapKey = <Value,>(
  * only for the click that focused the field; later clicks still position the caret normally.
  */
 const selectAllOnFocusProps = {
-  onFocus: (event: ReactFocusEvent<HTMLInputElement>) => {
+  onFocus: (event: ReactFocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     event.currentTarget.select();
   },
-  onMouseDown: (event: ReactMouseEvent<HTMLInputElement>) => {
+  onMouseDown: (
+    event: ReactMouseEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ) => {
     if (document.activeElement !== event.currentTarget) {
       event.currentTarget.dataset.selectOnMouseUp = "true";
     }
   },
-  onMouseUp: (event: ReactMouseEvent<HTMLInputElement>) => {
+  onMouseUp: (
+    event: ReactMouseEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ) => {
     if (event.currentTarget.dataset.selectOnMouseUp) {
       delete event.currentTarget.dataset.selectOnMouseUp;
       event.preventDefault();
     }
   },
+};
+
+/**
+ * Sizes a textarea to fit its text, so a long description is shown in full instead of scrolling. The CSS
+ * max-height still applies, and the box scrolls beyond it.
+ * @param textarea - The textarea to size.
+ */
+const fitTextareaToContent = (textarea: HTMLTextAreaElement) => {
+  // Measure without a scrollbar: while collapsed, one would narrow the box and add a wrapped line.
+  textarea.style.overflowY = "hidden";
+  textarea.style.height = "auto";
+  const borders = textarea.offsetHeight - textarea.clientHeight;
+  textarea.style.height = `${textarea.scrollHeight + borders}px`;
+  textarea.style.overflowY = "";
 };
 
 /**
@@ -1092,7 +1128,48 @@ function App() {
   const dayInputRef = useRef<HTMLInputElement | null>(null);
   const yearInputRef = useRef<HTMLInputElement | null>(null);
   const dateSegmentsRef = useRef(dateSegments);
-  const descriptionInputRef = useRef<HTMLInputElement | null>(null);
+  const descriptionInputRef = useRef<HTMLTextAreaElement | null>(null);
+  // AI descriptions: settings live in this browser only, and the browser calls the user's model server.
+  const [aiSettings, setAiSettings] = useState<AiSettings>(() => {
+    try {
+      return loadAiSettings(window.localStorage);
+    } catch {
+      return loadAiSettings(null);
+    }
+  });
+  const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
+  const [aiGeneration, setAiGeneration] = useState<{
+    pairId: string;
+    task: AiTask;
+    status: string;
+  } | null>(null);
+  // An AI error or notice is kept with the photo it was about, and shown only while that photo is selected.
+  const [aiMessageState, setAiMessageState] = useState<{
+    pairId: string | null;
+    message: string;
+    kind: "error" | "info";
+  } | null>(null);
+  const setAiDescribeError = (
+    message: string | null,
+    pairId?: string,
+    kind: "error" | "info" = "error",
+  ) =>
+    setAiMessageState(
+      message === null
+        ? null
+        : { pairId: pairId ?? selectedPairIdRef.current, message, kind },
+    );
+  const aiAbortRef = useRef<AbortController | null>(null);
+  // Tags and a place the AI suggested for one photo; nothing is applied until the user accepts it.
+  const [aiSuggestions, setAiSuggestions] = useState<{
+    pairId: string;
+    tags: string[];
+    location: {
+      suggestion: AiLocationSuggestion;
+      /** The place search's match for the suggested name, or null when it found none. */
+      place: Place | null;
+    } | null;
+  } | null>(null);
   const tagInputRef = useRef<HTMLInputElement | null>(null);
   const immichOutputRef = useRef<HTMLPreElement | null>(null);
   const isImmichOutputFollowingRef = useRef(true);
@@ -1153,6 +1230,29 @@ function App() {
     () => displayPairs[selectedIndex] ?? null,
     [displayPairs, selectedIndex],
   );
+  // Suggestions for the shown photo, minus tags it has since been given; hidden once nothing is left.
+  const visibleAiSuggestions = (() => {
+    if (!aiSuggestions || aiSuggestions.pairId !== selectedPair?.id) {
+      return null;
+    }
+    const tags = aiSuggestions.tags.filter(
+      (tag) =>
+        !metadata.tags.some(
+          (selected) =>
+            selected.toLocaleLowerCase() === tag.toLocaleLowerCase(),
+        ),
+    );
+    const location = metadata.location ? null : aiSuggestions.location;
+    return tags.length || location
+      ? { ...aiSuggestions, tags, location }
+      : null;
+  })();
+  const aiMessage =
+    aiMessageState &&
+    (aiMessageState.pairId === null ||
+      aiMessageState.pairId === selectedPair?.id)
+      ? aiMessageState
+      : null;
   // The live photo whose video is shown instead of its still; moving to another item shows its still again.
   const [liveVideoPairId, setLiveVideoPairId] = useState<string | null>(null);
   const isSelectedVideo = selectedPair?.mediaType === "video";
@@ -1376,11 +1476,43 @@ function App() {
   }, []);
 
   /**
+   * Grows or shrinks the Description box to fit its text, whenever the text or the shown photo changes and
+   * when the window is resized (which changes where lines wrap).
+   */
+  useLayoutEffect(() => {
+    const textarea = descriptionInputRef.current;
+    if (textarea) {
+      fitTextareaToContent(textarea);
+    }
+  }, [metadata.description, selectedPair?.id, viewMode]);
+
+  // Refit whenever the box's width changes (window resizes and the column's width animation), since that
+  // changes where lines wrap. Height-only changes, including our own, are ignored.
+  useEffect(() => {
+    const textarea = descriptionInputRef.current;
+    if (!textarea || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    let lastWidth = textarea.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (textarea.clientWidth !== lastWidth) {
+        lastWidth = textarea.clientWidth;
+        fitTextareaToContent(textarea);
+      }
+    });
+    observer.observe(textarea);
+    return () => observer.disconnect();
+  }, [viewMode, selectedPair?.id]);
+
+  /**
    * Keeps the selected pair's id in a ref, so background saves can tell whether their pair is still shown.
    */
   useEffect(() => {
     selectedPairIdRef.current = selectedPair?.id ?? null;
   }, [selectedPair?.id]);
+
+  // Stop an AI request still running when the app closes.
+  useEffect(() => () => aiAbortRef.current?.abort(), []);
 
   /**
    * Records a write to a group's files as its latest pending save, so the next save of the group
@@ -2206,6 +2338,177 @@ function App() {
   };
 
   /**
+   * Saves the AI description settings in this browser.
+   * @param settings - The settings from the AI settings dialog.
+   */
+  const handleSaveAiSettings = (settings: AiSettings) => {
+    setAiSettings(settings);
+    setIsAiSettingsOpen(false);
+    setAiDescribeError(null);
+    try {
+      saveAiSettings(window.localStorage, settings);
+    } catch {
+      setAiDescribeError(
+        "The AI settings could not be saved in this browser, so they last until the page is closed.",
+      );
+    }
+  };
+
+  /**
+   * Runs one AI task on the selected photo with the user's own vision model. The back of the photo (if any)
+   * is sent too, for notes written on it, and the existing description is sent as context.
+   * - "description" puts a new description in the Description field, where it can be edited and is saved
+   *   like typed text. Tags and location are left alone.
+   * - "suggestions" suggests tags, limited to tags that already exist, and a location when the model is
+   *   confident, for the user to accept. The description is left alone.
+   * The AI runs entirely in the browser: the photo goes from the page straight to the model server. Only a
+   * suggested place name is looked up with the app's place search. Clicking while a task runs cancels it.
+   * @param task - Which task to run.
+   */
+  const handleAiTask = async (task: AiTask) => {
+    const pair = selectedPair;
+    if (!pair || pair.mediaType === "video") {
+      return;
+    }
+    if (aiGeneration) {
+      aiAbortRef.current?.abort();
+      return;
+    }
+    if (!isAiConfigured(aiSettings)) {
+      setIsAiSettingsOpen(true);
+      return;
+    }
+
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    setAiDescribeError(null);
+    if (task === "suggestions") {
+      setAiSuggestions((current) =>
+        current?.pairId === pair.id ? null : current,
+      );
+    }
+    setAiGeneration({ pairId: pair.id, task, status: "Preparing the photo…" });
+    const updateStatus = (status: string) =>
+      setAiGeneration((current) =>
+        current?.pairId === pair.id ? { ...current, status } : current,
+      );
+
+    try {
+      const sides: [string, string | null][] = [
+        [pair.frontPath, pair.frontVersion],
+      ];
+      if (pair.backPath) {
+        sides.push([pair.backPath, pair.backVersion]);
+      }
+      const imageDataUrls = await Promise.all(
+        sides.map(async ([filePath, listedVersion]) => {
+          const version = imageVersions[filePath] ?? listedVersion ?? "";
+          const previewUrl = window.electronAPI
+            ? (await window.electronAPI.getPreviewDataUrl(filePath, version)) ||
+              toFileUrl(filePath)
+            : toFileUrl(filePath);
+          return imageUrlToJpegDataUrl(previewUrl);
+        }),
+      );
+      const analysis = await analyzeImage({
+        settings: aiSettings,
+        task,
+        imageDataUrls,
+        existingDescription: metadata.description,
+        knownTags: mergeTagSources(immichTags, recentTags),
+        selectedTags: metadata.tags,
+        signal: controller.signal,
+        onStatus: updateStatus,
+      });
+      // Only use the answer if the same photo is still shown.
+      if (selectedPairIdRef.current !== pair.id) {
+        return;
+      }
+      if (task === "description") {
+        updateFormField("description", analysis.description);
+        return;
+      }
+
+      // A place is only suggested when the photo has none yet and the place search can find it.
+      let location: NonNullable<typeof aiSuggestions>["location"] = null;
+      if (analysis.location && !metadata.location && window.electronAPI) {
+        updateStatus("Finding the place…");
+        const places = await window.electronAPI
+          .searchPlaces(analysis.location.name)
+          .catch(() => []);
+        location = { suggestion: analysis.location, place: places[0] ?? null };
+      }
+      if (selectedPairIdRef.current !== pair.id) {
+        return;
+      }
+      if (analysis.tags.length || location) {
+        setAiSuggestions({ pairId: pair.id, tags: analysis.tags, location });
+      } else {
+        setAiDescribeError(
+          "No existing tags fit this photo, and the model could not identify the place with confidence.",
+          pair.id,
+          "info",
+        );
+      }
+    } catch (error) {
+      if (selectedPairIdRef.current === pair.id) {
+        setAiDescribeError(
+          error instanceof AiDescribeError
+            ? error.message
+            : `The AI request failed: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+          pair.id,
+        );
+      }
+    } finally {
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
+      setAiGeneration(null);
+    }
+  };
+
+  /**
+   * Adds AI-suggested tags to the photo and removes them from the suggestions.
+   * @param tags - The suggested tags to add; they are all existing tags.
+   */
+  const acceptAiTags = (tags: string[]) => {
+    const missing = tags.filter(
+      (tag) =>
+        !metadata.tags.some(
+          (selected) =>
+            selected.toLocaleLowerCase() === tag.toLocaleLowerCase(),
+        ),
+    );
+    if (missing.length) {
+      updateTags([...metadata.tags, ...missing]);
+    }
+    setAiSuggestions((current) =>
+      current
+        ? {
+            ...current,
+            tags: current.tags.filter((tag) => !tags.includes(tag)),
+          }
+        : current,
+    );
+  };
+
+  /**
+   * Sets the photo's location to the AI-suggested place and adds it to the recent places.
+   * @param place - The place search's match for the suggestion.
+   */
+  const acceptAiLocation = (place: Place) => {
+    updateLocation(toPlaceLocation(place));
+    void window.electronAPI?.rememberPlace(place).catch(() => {
+      // The recent places list is a convenience; the location is set either way.
+    });
+    setAiSuggestions((current) =>
+      current ? { ...current, location: null } : current,
+    );
+  };
+
+  /**
    * Updates the tags array for the current pair's metadata.
    * Marks the current pair as having user changes that need to be persisted.
    * @param tags - The new array of tag strings.
@@ -2362,9 +2665,14 @@ function App() {
    * @param event - The React keyboard event containing the key pressed.
    */
   const handleDescriptionKeyDown = async (
-    event: ReactKeyboardEvent<HTMLInputElement>,
+    event: ReactKeyboardEvent<HTMLTextAreaElement>,
   ) => {
-    if (event.key !== "Enter") {
+    // Shift+Enter adds a line break; Enter (outside IME composition) moves on, as before.
+    if (
+      event.key !== "Enter" ||
+      event.shiftKey ||
+      event.nativeEvent.isComposing
+    ) {
       return;
     }
 
@@ -3708,9 +4016,9 @@ function App() {
 
                   <label className="metadata-description">
                     Description
-                    <input
+                    <textarea
                       ref={descriptionInputRef}
-                      type="text"
+                      rows={1}
                       value={metadata.description}
                       {...selectAllOnFocusProps}
                       onChange={(event) =>
@@ -3723,6 +4031,208 @@ function App() {
                       disabled={isPersistingRotation || isUploading}
                     />
                   </label>
+
+                  {!isSelectedVideo ? (
+                    <div
+                      className="ai-describe"
+                      role="group"
+                      aria-label="AI assistant"
+                    >
+                      {(
+                        [
+                          ["description", "Generate description"],
+                          ["suggestions", "Suggest tags and location"],
+                        ] as const
+                      ).map(([task, label]) => {
+                        const isRunning = aiGeneration?.task === task;
+                        return (
+                          <button
+                            key={task}
+                            type="button"
+                            className="secondary-button ai-icon-button"
+                            onClick={() => void handleAiTask(task)}
+                            disabled={
+                              isPersistingRotation ||
+                              isUploading ||
+                              (aiGeneration !== null &&
+                                (!isRunning ||
+                                  aiGeneration.pairId !== selectedPair?.id))
+                            }
+                            aria-label={isRunning ? `Cancel: ${label}` : label}
+                            title={
+                              isRunning
+                                ? "Cancel"
+                                : isAiConfigured(aiSettings)
+                                  ? `${label} (${aiSettings.model})`
+                                  : `${label}: set up an AI server first`
+                            }
+                          >
+                            <svg
+                              className="ai-icon"
+                              viewBox="0 0 24 24"
+                              aria-hidden="true"
+                            >
+                              {isRunning ? (
+                                <rect
+                                  x="7"
+                                  y="7"
+                                  width="10"
+                                  height="10"
+                                  rx="1.5"
+                                />
+                              ) : task === "description" ? (
+                                <>
+                                  <rect
+                                    x="4"
+                                    y="8"
+                                    width="16"
+                                    height="12"
+                                    rx="3"
+                                  />
+                                  <path d="M12 8V4.5M2 13v3M22 13v3M9.5 16.5h5" />
+                                  <circle cx="12" cy="3.5" r="1" />
+                                  <circle cx="9" cy="12.5" r="1" />
+                                  <circle cx="15" cy="12.5" r="1" />
+                                </>
+                              ) : (
+                                <>
+                                  <path d="M3 4v6.6a2 2 0 0 0 .6 1.4l8.4 8.4a2 2 0 0 0 2.8 0l5.6-5.6a2 2 0 0 0 0-2.8L12 3.6a2 2 0 0 0-1.4-.6H4a1 1 0 0 0-1 1z" />
+                                  <circle cx="7.5" cy="7.5" r="1.25" />
+                                </>
+                              )}
+                            </svg>
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className="secondary-button ai-icon-button"
+                        onClick={() => setIsAiSettingsOpen(true)}
+                        aria-label="AI settings"
+                        title="AI settings"
+                      >
+                        <svg
+                          className="ai-icon"
+                          viewBox="0 0 24 24"
+                          aria-hidden="true"
+                        >
+                          <circle cx="12" cy="12" r="3" />
+                          <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" />
+                        </svg>
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {!isSelectedVideo && (aiGeneration || aiMessage) ? (
+                    <p
+                      className={`ai-describe-message${
+                        !aiGeneration && aiMessage?.kind === "error"
+                          ? " error"
+                          : ""
+                      }`}
+                      role={
+                        !aiGeneration && aiMessage?.kind === "error"
+                          ? "alert"
+                          : "status"
+                      }
+                    >
+                      {aiGeneration ? aiGeneration.status : aiMessage?.message}
+                    </p>
+                  ) : null}
+
+                  {visibleAiSuggestions ? (
+                    <section
+                      className="ai-suggestions"
+                      aria-label="AI suggestions"
+                    >
+                      {visibleAiSuggestions.tags.length ? (
+                        <div className="ai-suggestion-row">
+                          <span className="ai-suggestion-label">
+                            Suggested tags
+                          </span>
+                          <div className="ai-suggestion-chips">
+                            {visibleAiSuggestions.tags.map((tag) => (
+                              <button
+                                key={tag}
+                                type="button"
+                                className="ai-suggestion-chip"
+                                onClick={() => acceptAiTags([tag])}
+                                disabled={isPersistingRotation || isUploading}
+                                aria-label={`Add tag ${tag}`}
+                              >
+                                <span aria-hidden="true">+</span> {tag}
+                              </button>
+                            ))}
+                            {visibleAiSuggestions.tags.length > 1 ? (
+                              <button
+                                type="button"
+                                className="secondary-button ai-suggestion-action"
+                                onClick={() =>
+                                  acceptAiTags(visibleAiSuggestions.tags)
+                                }
+                                disabled={isPersistingRotation || isUploading}
+                              >
+                                Add all
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
+                      {visibleAiSuggestions.location ? (
+                        <div className="ai-suggestion-row">
+                          <span className="ai-suggestion-label">
+                            Suggested location
+                          </span>
+                          {visibleAiSuggestions.location.place ? (
+                            <div className="ai-suggestion-place">
+                              <span>
+                                {describePlace(
+                                  visibleAiSuggestions.location.place,
+                                )}
+                                <span className="ai-suggestion-evidence">
+                                  {
+                                    visibleAiSuggestions.location.suggestion
+                                      .evidence
+                                  }
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                className="secondary-button ai-suggestion-action"
+                                onClick={() => {
+                                  const place =
+                                    visibleAiSuggestions.location?.place;
+                                  if (place) {
+                                    acceptAiLocation(place);
+                                  }
+                                }}
+                                disabled={isPersistingRotation || isUploading}
+                              >
+                                Set location
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="ai-suggestion-place">
+                              {visibleAiSuggestions.location.suggestion.name}{" "}
+                              <span className="ai-suggestion-evidence">
+                                Not found by the place search; search for it
+                                under Location to set it.
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="ai-suggestions-dismiss"
+                        onClick={() => setAiSuggestions(null)}
+                        aria-label="Dismiss AI suggestions"
+                        title="Dismiss suggestions"
+                      >
+                        <span aria-hidden="true">&times;</span>
+                      </button>
+                    </section>
+                  ) : null}
 
                   <button
                     type="button"
@@ -4574,6 +5084,12 @@ function App() {
         onConfirm={(date) => void handleConfirmSetFolderDate(date)}
         onClose={() => setIsSetFolderDateModalOpen(false)}
         isSubmitting={isSettingFolderDate}
+      />
+      <AiSettingsDialog
+        isOpen={isAiSettingsOpen}
+        settings={aiSettings}
+        onSave={handleSaveAiSettings}
+        onCancel={() => setIsAiSettingsOpen(false)}
       />
       <SetLocationModal
         isOpen={isSetLocationModalOpen}
