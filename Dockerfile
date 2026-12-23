@@ -52,7 +52,7 @@ RUN immich-go version
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY package.json server.js serverLogger.js core.js imageFileQueue.js previewCache.js auth.js pathAccess.js managedImmichSettings.js immichLookup.js geocoder.js videoMedia.js docker-entrypoint.sh ./
+COPY package.json server.js serverLogger.js core.js imageFileQueue.js previewCache.js auth.js pathAccess.js managedImmichSettings.js immichLookup.js immichLibrary.js geocoder.js videoMedia.js docker-entrypoint.sh ./
 RUN sed -i 's/\r$//' /app/docker-entrypoint.sh \
     && chmod 755 /app/docker-entrypoint.sh
 

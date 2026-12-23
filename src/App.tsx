@@ -71,6 +71,7 @@ import {
 } from "./placeTypes";
 import { SetLocationModal } from "./SetLocationModal";
 import { SetFolderDateModal } from "./SetFolderDateModal";
+import { LoadMorePhotos } from "./LoadMorePhotos";
 import { ThumbnailGrid } from "./ThumbnailGrid";
 import {
   GRID_THUMBNAIL_SIZE,
@@ -96,9 +97,25 @@ import {
   isWebApp,
   loadImmichTags,
   type CurrentUser,
+  type ImmichAlbum,
 } from "./webApi";
+import {
+  getPhotoApi,
+  isImmichPath,
+  type ImmichCursor,
+  type ImmichOrder,
+  type ImmichPhotoFields,
+  type ImmichPhotosRequest,
+  type ImmichUpdateRequest,
+  type ImmichUpdateResult,
+} from "./immichSource";
+import {
+  ImmichSourceDialog,
+  type ImmichConnection,
+  type ImmichSelection,
+} from "./ImmichSourceDialog";
 
-type ImagePair = {
+type ImagePair = Partial<ImmichPhotoFields> & {
   id: string;
   /** The A-file name, prefixed with its folder relative to the loaded folder in nested mode. */
   imageLabel: string;
@@ -354,7 +371,33 @@ declare global {
         includeSubfolders: boolean,
       ) => Promise<SetFolderProcessedResult>;
       loadImmichSettings: () => Promise<ImmichSettings>;
-      saveImmichSettings: (settings: ImmichSettings) => Promise<ImmichSettings>;
+      /** With connectionOnly, the upload album may still be blank. */
+      saveImmichSettings: (
+        settings: ImmichSettings & { connectionOnly?: boolean },
+      ) => Promise<ImmichSettings>;
+      /** The calls below use the saved Immich connection. */
+      listImmichAlbums: () => Promise<ImmichAlbum[]>;
+      listImmichTags: () => Promise<string[]>;
+      listImmichPhotos: (request: ImmichPhotosRequest) => Promise<{
+        photos: ImagePair[];
+        nextCursor: ImmichCursor | null;
+        /** Why stacks could not be loaded, or an empty string. */
+        warning: string;
+      }>;
+      readImmichMetadata: (assetId: string) => Promise<SidecarValues>;
+      updateImmichPhotos: (
+        request: ImmichUpdateRequest,
+      ) => Promise<ImmichUpdateResult[]>;
+      /** A preview the page may draw to a canvas. */
+      getImmichPreviewUrl: (
+        assetId: string,
+        version: string,
+      ) => Promise<string>;
+      getImmichMediaUrl: (
+        assetId: string,
+        kind: string,
+        version: string,
+      ) => string;
       uploadToImmich: (
         settings: ImmichSettings,
         directoryPath: string,
@@ -563,8 +606,9 @@ const useDisplayedPreview = (
       let src = "";
       if (filePath) {
         try {
-          src = window.electronAPI
-            ? (await window.electronAPI.getPreviewDataUrl(filePath, version)) ||
+          const electronApi = getPhotoApi();
+          src = electronApi
+            ? (await electronApi.getPreviewDataUrl(filePath, version)) ||
               toFileUrl(filePath)
             : toFileUrl(filePath);
         } catch {
@@ -659,7 +703,7 @@ const SelectedVideo = ({
   /** File versions changed since the folder was read, by path. */
   imageVersions: Record<string, string>;
 }) => {
-  const electronApi = window.electronAPI;
+  const electronApi = getPhotoApi();
   const videoPath = isLiveVideo ? pair.liveVideoPath : pair.frontPath;
   if (!electronApi || !videoPath) {
     return null;
@@ -678,7 +722,8 @@ const SelectedVideo = ({
           : electronApi.getThumbnailUrl(videoPath, VIDEO_POSTER_SIZE, version)
       }
       spriteUrl={
-        isLiveVideo
+        // Immich has no seek-bar previews.
+        isLiveVideo || isImmichPath(videoPath)
           ? undefined
           : electronApi.getVideoSpriteUrl(videoPath, version)
       }
@@ -981,6 +1026,24 @@ const readPairSidecars = (
 function App() {
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [directoryPath, setDirectoryPath] = useState("");
+  // The open Immich album or library; null while a folder (or nothing) is open.
+  const [immichSource, setImmichSource] = useState<ImmichSelection | null>(
+    null,
+  );
+  const [immichOrder, setImmichOrder] = useState<ImmichOrder>("desc");
+  const [immichCursor, setImmichCursor] = useState<ImmichCursor | null>(null);
+  const [isImmichDialogOpen, setIsImmichDialogOpen] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState("");
+  // Why stacks are missing. Kept out of the status line, which each selected photo replaces.
+  const [immichWarning, setImmichWarning] = useState("");
+  // Changes with every newly opened source, so a page that arrives late is not added to another one.
+  const sourceRevisionRef = useRef(0);
+  const isLoadingMoreRef = useRef(false);
+  // The Immich photo whose details could not be read; it stays locked, as saving would overwrite them.
+  const [unreadablePairId, setUnreadablePairId] = useState<string | null>(null);
+  // Immich can replace a location but not remove one, so a stored one cannot be cleared.
+  const [hasStoredLocation, setHasStoredLocation] = useState(false);
   // Set from the folder browser on each load; sorting, set-date, and upload keep using it.
   const [includeNested, setIncludeNested] = useState(false);
   const [folderCount, setFolderCount] = useState(0);
@@ -1107,6 +1170,9 @@ function App() {
   const editRevisionRef = useRef(0);
   const pairHasSidecarRef = useRef(false);
   const selectedPairIdRef = useRef<string | null>(null);
+  const displayPairCountRef = useRef(0);
+  // A bulk edit's result, shown instead of the image status when the edited photo is reloaded after it.
+  const bulkStatusRef = useRef<string | null>(null);
   const pendingSavesRef = useRef(new Map<string, Promise<boolean>>());
   const unsavedEditsRef = useRef(new Map<string, UnsavedPairEdits>());
   const sidecarPrefetchRef = useRef(
@@ -1261,10 +1327,11 @@ function App() {
     selectedPair.liveVideoPath !== null &&
     liveVideoPairId === selectedPair.id;
   // Videos are never rotated, and a live photo's still is rotated only while it is shown.
-  const canRotateSelectedFront = !isSelectedVideo && !isShowingLiveVideo;
+  const canRotateSelectedFront =
+    !immichSource && !isSelectedVideo && !isShowingLiveVideo;
 
   const gridCells = useMemo<ThumbnailGridCell[]>(() => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (!electronApi) {
       return [];
     }
@@ -1285,6 +1352,9 @@ function App() {
       mediaType: pair.mediaType,
       isLivePhoto: pair.liveVideoPath !== null,
       durationSeconds: pair.durationSeconds,
+      stackCount: pair.stackedPhotos?.length
+        ? pair.stackedPhotos.length + (pair.backPath ? 2 : 1)
+        : 0,
     }));
   }, [displayPairs, gridRotations, imageVersions, savedDates, savedPairIds]);
 
@@ -1346,7 +1416,7 @@ function App() {
    * Hydrates the immichSettings state and displays any error messages from failed loads.
    */
   useEffect(() => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (!electronApi) {
       return;
     }
@@ -1411,7 +1481,7 @@ function App() {
    * Updates the immichOutput and immichStatus states when progress events occur.
    */
   useEffect(() => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (!electronApi) {
       return;
     }
@@ -1509,7 +1579,8 @@ function App() {
    */
   useEffect(() => {
     selectedPairIdRef.current = selectedPair?.id ?? null;
-  }, [selectedPair?.id]);
+    displayPairCountRef.current = displayPairs.length;
+  }, [displayPairs.length, selectedPair?.id]);
 
   // Stop an AI request still running when the app closes.
   useEffect(() => () => aiAbortRef.current?.abort(), []);
@@ -1552,7 +1623,7 @@ function App() {
       pairRotations: PairRotationState,
       editRevision: number,
     ) => {
-      const electronApi = window.electronAPI;
+      const electronApi = getPhotoApi();
       if (!electronApi) {
         return Promise.resolve(false);
       }
@@ -1655,9 +1726,9 @@ function App() {
    */
   const rotateFromGrid = useCallback(
     (pairId: string, delta: number) => {
-      const electronApi = window.electronAPI;
+      const electronApi = getPhotoApi();
       const pair = pairs.find((candidate) => candidate.id === pairId);
-      if (!electronApi || !pair || isUploading) {
+      if (!electronApi || !pair || isUploading || immichSource) {
         return;
       }
 
@@ -1730,7 +1801,7 @@ function App() {
       });
       trackPairOperation(pairId, operation);
     },
-    [isUploading, pairs, trackPairOperation],
+    [immichSource, isUploading, pairs, trackPairOperation],
   );
 
   /**
@@ -1772,7 +1843,7 @@ function App() {
         return false;
       }
 
-      if (!window.electronAPI) {
+      if (!getPhotoApi()) {
         setStatus("This application must run inside Electron.");
         return false;
       }
@@ -1869,7 +1940,7 @@ function App() {
    * Unsaved values from a failed save take precedence over the sidecar.
    */
   useEffect(() => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (!selectedPair || !electronApi) {
       return;
     }
@@ -1878,7 +1949,8 @@ function App() {
     const pair = selectedPair;
     const imageStatus = formatImageStatus(
       selectedIndex,
-      displayPairs.length,
+      // Read from a ref: more photos arriving must not reload the open photo and discard what is typed.
+      displayPairCountRef.current,
       pair.imageLabel,
     );
 
@@ -1895,7 +1967,8 @@ function App() {
       setDateSegments(loadedSegments);
       setRotations(pairRotations);
       setIsHydrated(true);
-      setStatus(statusMessage);
+      setStatus(bulkStatusRef.current ?? statusMessage);
+      bulkStatusRef.current = null;
     };
 
     const loadMetadataFromSidecar = async () => {
@@ -1926,6 +1999,8 @@ function App() {
         }
 
         pairHasSidecarRef.current = frontXmpValues.hasSidecar;
+        setUnreadablePairId(null);
+        setHasStoredLocation(Boolean(frontXmpValues.location));
         const loadedTags = frontXmpValues.tags ?? [];
         setRecentTags((current) => [
           ...loadedTags,
@@ -1960,6 +2035,8 @@ function App() {
 
         // Treat an unreadable sidecar as existing, so leaving the pair unchanged does not overwrite it.
         pairHasSidecarRef.current = true;
+        setHasStoredLocation(false);
+        setUnreadablePairId(isImmichPath(pair.frontPath) ? pair.id : null);
         applyLoadedValues(
           unsavedEdits?.formValues ?? {
             date: defaultDate,
@@ -1979,14 +2056,14 @@ function App() {
     return () => {
       isMounted = false;
     };
-  }, [displayPairs.length, pairReloadToken, selectedIndex, selectedPair]);
+  }, [pairReloadToken, selectedIndex, selectedPair]);
 
   /**
    * Prefetches the neighbouring pairs' images and sidecar metadata once the current pair is shown.
    * Pairs with a pending save are skipped; they are loaded after their save finishes.
    */
   useEffect(() => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (!electronApi || !selectedPair || !isHydrated) {
       return;
     }
@@ -2102,6 +2179,7 @@ function App() {
         isPersistingRotation ||
         isUploading ||
         !isHydrated ||
+        immichSource !== null ||
         (field === "front" && !canRotateSelectedFront)
       ) {
         return;
@@ -2115,6 +2193,7 @@ function App() {
     },
     [
       canRotateSelectedFront,
+      immichSource,
       isHydrated,
       isPersistingRotation,
       isUploading,
@@ -2128,10 +2207,11 @@ function App() {
    * before the rename. The pair is then replaced in place with its new paths, keeping it selected.
    */
   const toggleDoNotUpload = useCallback(async () => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (
       !electronApi ||
       !selectedPair ||
+      immichSource ||
       isTogglingDoNotUpload ||
       isPersistingRotation ||
       isUploading ||
@@ -2208,6 +2288,7 @@ function App() {
       setIsTogglingDoNotUpload(false);
     }
   }, [
+    immichSource,
     isHydrated,
     isPersistingRotation,
     isTogglingDoNotUpload,
@@ -2403,8 +2484,9 @@ function App() {
       const imageDataUrls = await Promise.all(
         sides.map(async ([filePath, listedVersion]) => {
           const version = imageVersions[filePath] ?? listedVersion ?? "";
-          const previewUrl = window.electronAPI
-            ? (await window.electronAPI.getPreviewDataUrl(filePath, version)) ||
+          const electronApi = getPhotoApi();
+          const previewUrl = electronApi
+            ? (await electronApi.getPreviewDataUrl(filePath, version)) ||
               toFileUrl(filePath)
             : toFileUrl(filePath);
           return imageUrlToJpegDataUrl(previewUrl);
@@ -2431,9 +2513,10 @@ function App() {
 
       // A place is only suggested when the photo has none yet and the place search can find it.
       let location: NonNullable<typeof aiSuggestions>["location"] = null;
-      if (analysis.location && !metadata.location && window.electronAPI) {
+      const electronApi = getPhotoApi();
+      if (analysis.location && !metadata.location && electronApi) {
         updateStatus("Finding the place…");
-        const places = await window.electronAPI
+        const places = await electronApi
           .searchPlaces(analysis.location.name)
           .catch(() => []);
         location = { suggestion: analysis.location, place: places[0] ?? null };
@@ -2500,9 +2583,11 @@ function App() {
    */
   const acceptAiLocation = (place: Place) => {
     updateLocation(toPlaceLocation(place));
-    void window.electronAPI?.rememberPlace(place).catch(() => {
-      // The recent places list is a convenience; the location is set either way.
-    });
+    void getPhotoApi()
+      ?.rememberPlace(place)
+      .catch(() => {
+        // The recent places list is a convenience; the location is set either way.
+      });
     setAiSuggestions((current) =>
       current ? { ...current, location: null } : current,
     );
@@ -2740,15 +2825,220 @@ function App() {
   };
 
   /**
-   * Loads images from a selected directory by persisting any pending changes first.
-   * Scans the directory for photos and displays them in pairs based on file creation time.
+   * Saves pending changes before another folder or album opens, and asks before losing any that failed.
+   * @param target - What is about to open, for the question: "folder" or "album".
+   * @returns True when it is safe to open it.
    */
+  const leaveCurrentSource = async (target: "folder" | "album") => {
+    if (!(await persistReviewedPair())) {
+      return false;
+    }
+
+    setStatus("Saving changes...");
+    const unsavedImages = await waitForPendingSaves();
+    if (
+      unsavedImages.length &&
+      !(await confirm({
+        title: `Open the other ${target}?`,
+        body: (
+          <p>
+            Changes to {unsavedImages.join(", ")} could not be saved and{" "}
+            <strong>will be lost</strong> if you open the other {target}.
+          </p>
+        ),
+        confirmLabel: "Open and discard changes",
+        cancelLabel: "Stay here",
+        isDestructive: true,
+      }))
+    ) {
+      setStatus(`Nothing else opened.${describeUnsavedImages(unsavedImages)}`);
+      return false;
+    }
+    return true;
+  };
+
+  /**
+   * Shows the photos of a newly opened folder or album in the grid, with nothing left of the previous one.
+   * @param files - The photos.
+   */
+  const showNewSource = (files: ImagePair[]) => {
+    sourceRevisionRef.current += 1;
+    unsavedEditsRef.current.clear();
+    sidecarPrefetchRef.current.clear();
+    hasUserChangedRef.current = false;
+    setImageVersions({});
+    setIsHydrated(false);
+    setPairs(files);
+    resetSavedPairs();
+    setViewMode("grid");
+    setGridFocusPairId(null);
+    setSelectedGridIds(new Set());
+    setImageFilter("all");
+    setImageNumberInput("1");
+    setSelectedPairId(files[0]?.id ?? null);
+    setLoadMoreError("");
+  };
+
+  /**
+   * Opens an Immich album or the whole library, after saving pending changes.
+   * @param source - What to open.
+   * @param order - Newest or oldest first, by date taken.
+   */
+  const openImmichSource = async (
+    source: ImmichSelection,
+    order: ImmichOrder,
+  ) => {
+    const electronApi = getPhotoApi();
+    if (!electronApi) {
+      return;
+    }
+    setIsImmichDialogOpen(false);
+    setIsBusy(true);
+    try {
+      if (!(await leaveCurrentSource("album"))) {
+        return;
+      }
+      setStatus("Loading photos from Immich...");
+      const page = await electronApi.listImmichPhotos({
+        albumId: source.albumId,
+        order,
+        cursor: null,
+      });
+      showNewSource(page.photos);
+      setDirectoryPath("");
+      setIncludeNested(false);
+      setImmichSource(source);
+      setImmichOrder(order);
+      setImmichCursor(page.nextCursor);
+      setImmichWarning(page.warning);
+      setRecentTags([]);
+      setStatus(
+        page.photos.length
+          ? `Opened ${source.title} from Immich.`
+          : `${source.title} has no photos.`,
+      );
+      if (!isWebApp()) {
+        // The web app already loads the tags for its upload form.
+        void electronApi.listImmichTags().then(
+          (tags) => {
+            setImmichTags(tags);
+            setImmichTagError("");
+          },
+          (error) =>
+            setImmichTagError(
+              error instanceof Error
+                ? error.message
+                : "Tags could not be loaded.",
+            ),
+        );
+      }
+    } catch (error) {
+      setStatus(
+        error instanceof Error
+          ? error.message
+          : "Unable to load photos from Immich.",
+      );
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  /**
+   * Adds the next page of Immich photos to the list, leaving the open photo and its edits alone.
+   */
+  const loadMoreImmichPhotos = useCallback(async () => {
+    const electronApi = getPhotoApi();
+    if (
+      !electronApi ||
+      !immichSource ||
+      !immichCursor ||
+      isLoadingMoreRef.current
+    ) {
+      return;
+    }
+    const revision = sourceRevisionRef.current;
+    isLoadingMoreRef.current = true;
+    setIsLoadingMore(true);
+    setLoadMoreError("");
+    try {
+      const page = await electronApi.listImmichPhotos({
+        albumId: immichSource.albumId,
+        order: immichOrder,
+        cursor: immichCursor,
+      });
+      if (revision !== sourceRevisionRef.current) {
+        return;
+      }
+      setPairs((current) => {
+        const knownIds = new Set(current.map((pair) => pair.id));
+        return [
+          ...current,
+          ...page.photos.filter((photo) => !knownIds.has(photo.id)),
+        ];
+      });
+      setImmichCursor(page.nextCursor);
+    } catch (error) {
+      if (revision === sourceRevisionRef.current) {
+        setLoadMoreError(
+          error instanceof Error
+            ? error.message
+            : "More photos could not be loaded.",
+        );
+      }
+    } finally {
+      isLoadingMoreRef.current = false;
+      setIsLoadingMore(false);
+    }
+  }, [immichCursor, immichOrder, immichSource]);
+
+  /**
+   * Loads the next page before Review reaches the last loaded photo.
+   */
+  useEffect(() => {
+    if (
+      viewMode !== "review" ||
+      !immichCursor ||
+      loadMoreError ||
+      selectedIndex < displayPairs.length - 5
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => void loadMoreImmichPhotos(), 0);
+    return () => window.clearTimeout(timer);
+  }, [
+    displayPairs.length,
+    immichCursor,
+    loadMoreError,
+    loadMoreImmichPhotos,
+    selectedIndex,
+    viewMode,
+  ]);
+
+  /**
+   * Saves the Immich connection, keeping the other upload settings as they were saved.
+   * @param connection - The server URL and API key; a managed value is left to the server.
+   */
+  const saveImmichConnection = async (connection: ImmichConnection) => {
+    const electronApi = getPhotoApi();
+    if (!electronApi) {
+      throw new Error("API is not available.");
+    }
+    const saved = await electronApi.loadImmichSettings();
+    await electronApi.saveImmichSettings({
+      ...saved,
+      ...connection,
+      connectionOnly: true,
+    });
+    setImmichSettings((current) => ({ ...current, ...connection }));
+  };
+
   /**
    * Loads images from a selected directory by persisting any pending changes first.
    * Scans the directory for photos and displays them in pairs based on file creation time.
    */
   const handleChooseDirectory = async () => {
-    if (!window.electronAPI) {
+    const electronApi = getPhotoApi();
+    if (!electronApi) {
       setStatus("This application must run inside Electron.");
       return;
     }
@@ -2757,38 +3047,13 @@ function App() {
     setStatus("Scanning directory for photos...");
 
     try {
-      const selection = await chooseDirectory(
-        window.electronAPI.browseDirectory,
-      );
+      const selection = await chooseDirectory(electronApi.browseDirectory);
       if (!selection) {
         setStatus("No directory selected.");
         return;
       }
 
-      if (!(await persistReviewedPair())) {
-        return;
-      }
-
-      setStatus("Saving changes...");
-      const unsavedImages = await waitForPendingSaves();
-      if (
-        unsavedImages.length &&
-        !(await confirm({
-          title: "Open the other folder?",
-          body: (
-            <p>
-              Changes to {unsavedImages.join(", ")} could not be saved and{" "}
-              <strong>will be lost</strong> if you open the other folder.
-            </p>
-          ),
-          confirmLabel: "Open and discard changes",
-          cancelLabel: "Stay in this folder",
-          isDestructive: true,
-        }))
-      ) {
-        setStatus(
-          `Stayed in this folder.${describeUnsavedImages(unsavedImages)}`,
-        );
+      if (!(await leaveCurrentSource("folder"))) {
         return;
       }
 
@@ -2797,14 +3062,14 @@ function App() {
           ? "Scanning directory and nested folders for photos..."
           : "Scanning directory for photos...",
       );
-      const result = await window.electronAPI.readDirectory(
+      const result = await electronApi.readDirectory(
         selection.path,
         sortBy,
         selection.recursive,
       );
-      unsavedEditsRef.current.clear();
-      sidecarPrefetchRef.current.clear();
-      setImageVersions({});
+      showNewSource(result.files);
+      setImmichSource(null);
+      setImmichCursor(null);
       setDirectoryPath(result.directoryPath);
       setIncludeNested(result.recursive);
       setFolderCount(result.folderCount);
@@ -2819,16 +3084,7 @@ function App() {
       setCompressionItems([]);
       setUploadElapsedSeconds(0);
       isImmichOutputFollowingRef.current = true;
-      setIsHydrated(false);
-      setPairs(result.files);
-      resetSavedPairs();
-      setViewMode("grid");
-      setGridFocusPairId(null);
-      setSelectedGridIds(new Set());
-      setImageFilter("all");
       setRecentTags(result.recentTags);
-      setImageNumberInput("1");
-      setSelectedPairId(result.files[0]?.id ?? null);
 
       if (!result.files.length) {
         setStatus(
@@ -2858,7 +3114,8 @@ function App() {
    */
   const reloadDirectory = useCallback(
     async (nextSortBy: SortOption) => {
-      if (!window.electronAPI || !directoryPath) {
+      const electronApi = getPhotoApi();
+      if (!electronApi || !directoryPath) {
         setSortBy(nextSortBy);
         return;
       }
@@ -2872,7 +3129,7 @@ function App() {
 
       try {
         await waitForPendingSaves();
-        const result = await window.electronAPI.readDirectory(
+        const result = await electronApi.readDirectory(
           directoryPath,
           nextSortBy,
           includeNested,
@@ -3040,7 +3297,7 @@ function App() {
    * Saves settings, processes any outstanding rotation tasks, then uploads the directory.
    */
   const handleImmichUpload = async () => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (!electronApi) {
       setImmichStatus("This application must run inside Electron.");
       return;
@@ -3123,7 +3380,7 @@ function App() {
    * its sidecar.
    */
   const handleCompressVideosNow = async () => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (!electronApi) {
       setImmichStatus("This application must run inside Electron.");
       return;
@@ -3225,7 +3482,7 @@ function App() {
     setStatus(`Setting date for images without saved metadataâ€¦`);
 
     try {
-      const electronApi = window.electronAPI;
+      const electronApi = getPhotoApi();
       if (!electronApi) {
         throw new Error("API is not available.");
       }
@@ -3341,7 +3598,7 @@ function App() {
     setStatus("Resetting processing for all images...");
 
     try {
-      const electronApi = window.electronAPI;
+      const electronApi = getPhotoApi();
       if (!electronApi) {
         throw new Error("API is not available.");
       }
@@ -3413,7 +3670,7 @@ function App() {
     setStatus(`Setting date for ${chosenPairs.length} selected groups...`);
 
     try {
-      const electronApi = window.electronAPI;
+      const electronApi = getPhotoApi();
       if (!electronApi) {
         throw new Error("API is not available.");
       }
@@ -3444,11 +3701,12 @@ function App() {
         ),
       );
 
-      setStatus(
-        result.ok
-          ? `Set date to ${date} for ${result.updatedPairs} image group${result.updatedPairs === 1 ? "" : "s"}.`
-          : `Date set for ${result.updatedPairs} image group${result.updatedPairs === 1 ? "" : "s"} with ${result.errors.length} error${result.errors.length === 1 ? "" : "s"}: ${result.errors.slice(0, 2).join("; ")}${result.errors.length > 2 ? "..." : ""}`,
-      );
+      const resultStatus = result.ok
+        ? `Set date to ${date} for ${result.updatedPairs} image group${result.updatedPairs === 1 ? "" : "s"}.`
+        : `Date set for ${result.updatedPairs} image group${result.updatedPairs === 1 ? "" : "s"} with ${result.errors.length} error${result.errors.length === 1 ? "" : "s"}: ${result.errors.slice(0, 2).join("; ")}${result.errors.length > 2 ? "..." : ""}`;
+      // Reloading the open photo would otherwise replace this at once.
+      bulkStatusRef.current = resultStatus;
+      setStatus(resultStatus);
       setIsSelectedDateModalOpen(false);
       sidecarPrefetchRef.current.clear();
       setIsHydrated(false);
@@ -3467,7 +3725,7 @@ function App() {
    * Counts the selected groups that already have a location, for the replace confirmation.
    */
   const countSelectedLocations = async () => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (!electronApi) {
       throw new Error("API is not available.");
     }
@@ -3496,7 +3754,7 @@ function App() {
     setStatus(`Setting location for ${chosenPairs.length} selected groups...`);
 
     try {
-      const electronApi = window.electronAPI;
+      const electronApi = getPhotoApi();
       if (!electronApi) {
         throw new Error("API is not available.");
       }
@@ -3561,7 +3819,7 @@ function App() {
     setStatus(`Adding tags to ${chosenPairs.length} selected groups...`);
 
     try {
-      const electronApi = window.electronAPI;
+      const electronApi = getPhotoApi();
       if (!electronApi) {
         throw new Error("API is not available.");
       }
@@ -3619,7 +3877,7 @@ function App() {
     value: boolean,
     includeSubfolders: boolean,
   ) => {
-    const electronApi = window.electronAPI;
+    const electronApi = getPhotoApi();
     if (!electronApi || !directoryPath) {
       return;
     }
@@ -3679,6 +3937,27 @@ function App() {
       ? doNotUploadError.message
       : "";
   const isImageControlLocked = isTransitionLocked || !isHydrated;
+  const hasSource = Boolean(directoryPath) || immichSource !== null;
+  const immichNotice =
+    !immichSource || !selectedPair
+      ? ""
+      : selectedPair.isReadOnly
+        ? "This photo belongs to someone else, so it can only be viewed."
+        : unreadablePairId === selectedPair.id
+          ? "This photo's details could not be loaded from Immich, so it cannot be edited. Open it again to retry."
+          : selectedPair.isBackLinked
+            ? "Changes are saved to both the front and the back in Immich."
+            : selectedPair.backPath || selectedPair.stackedPhotos?.length
+              ? "Changes are saved to the main photo of this stack only."
+              : "";
+  const isEditLocked =
+    isPersistingRotation ||
+    isUploading ||
+    Boolean(
+      immichSource &&
+      selectedPair &&
+      (selectedPair.isReadOnly || unreadablePairId === selectedPair.id),
+    );
   const getDisplayedVersion = (
     filePath: string | null,
     listedVersion: string | null,
@@ -3739,6 +4018,14 @@ function App() {
           >
             {directoryPath ? "Choose different folder" : "Load directory"}
           </button>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => setIsImmichDialogOpen(true)}
+            disabled={isTransitionLocked}
+          >
+            {immichSource ? "Choose different album" : "Open Immich"}
+          </button>
         </div>
       </header>
 
@@ -3749,7 +4036,7 @@ function App() {
             Saving {pendingSaveCount} image{pendingSaveCount === 1 ? "" : "s"}…
           </span>
         ) : null}
-        {directoryPath && viewMode === "grid" && selectedGridIds.size > 0 ? (
+        {hasSource && viewMode === "grid" && selectedGridIds.size > 0 ? (
           <div
             className="selection-actions"
             role="group"
@@ -3801,6 +4088,11 @@ function App() {
             </button>
           </div>
         ) : null}
+        {immichSource ? (
+          <div className="folder-processed">
+            <strong>Immich: {immichSource.title}</strong>
+          </div>
+        ) : null}
         {directoryPath ? (
           <div className="folder-processed">
             <strong>{directoryPath}</strong>
@@ -3847,9 +4139,11 @@ function App() {
         ) : null}
       </div>
 
-      {!directoryPath ? (
+      {!hasSource ? (
         <section className="empty-state">
-          <p>Select a local directory to review your images.</p>
+          <p>
+            Load a folder, or open photos from Immich, to review your images.
+          </p>
         </section>
       ) : (
         <main className="workspace">
@@ -3875,41 +4169,60 @@ function App() {
               >
                 Review
               </button>
-              <button
-                type="button"
-                aria-pressed={viewMode === "upload"}
-                onClick={() => void openUploadView()}
-                disabled={isTransitionLocked}
-              >
-                Upload
-              </button>
+              {immichSource ? null : (
+                <button
+                  type="button"
+                  aria-pressed={viewMode === "upload"}
+                  onClick={() => void openUploadView()}
+                  disabled={isTransitionLocked}
+                >
+                  Upload
+                </button>
+              )}
             </div>
             {viewMode === "upload" ? null : (
               <div className="view-bar-controls">
                 <label className="sort-control">
                   <span>Sort by</span>
                   <select
-                    value={sortBy}
+                    value={immichSource ? `dateTaken-${immichOrder}` : sortBy}
                     onChange={(event) => {
+                      if (immichSource) {
+                        void openImmichSource(
+                          immichSource,
+                          event.target.value === "dateTaken-asc"
+                            ? "asc"
+                            : "desc",
+                        );
+                        return;
+                      }
                       const nextSortBy = event.target.value as SortOption;
                       void reloadDirectory(nextSortBy);
                     }}
                     disabled={isImageControlLocked}
                   >
-                    <option value="createdAt-asc">
-                      File created (oldest first)
-                    </option>
-                    <option value="createdAt-desc">
-                      File created (newest first)
-                    </option>
+                    {immichSource ? null : (
+                      <>
+                        <option value="createdAt-asc">
+                          File created (oldest first)
+                        </option>
+                        <option value="createdAt-desc">
+                          File created (newest first)
+                        </option>
+                      </>
+                    )}
                     <option value="dateTaken-asc">
                       Date taken (oldest first)
                     </option>
                     <option value="dateTaken-desc">
                       Date taken (newest first)
                     </option>
-                    <option value="fileName-asc">File name (A-Z)</option>
-                    <option value="fileName-desc">File name (Z-A)</option>
+                    {immichSource ? null : (
+                      <>
+                        <option value="fileName-asc">File name (A-Z)</option>
+                        <option value="fileName-desc">File name (Z-A)</option>
+                      </>
+                    )}
                   </select>
                 </label>
                 <label className="sort-control filter-control">
@@ -3926,11 +4239,17 @@ function App() {
                       (!isHydrated && selectedPair !== null)
                     }
                   >
-                    {imageFilterOptions.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label} ({filterCounts[option.value]})
-                      </option>
-                    ))}
+                    {imageFilterOptions
+                      .filter(
+                        (option) =>
+                          !immichSource || option.value !== "unprocessed",
+                      )
+                      .map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label} ({filterCounts[option.value]}
+                          {immichCursor ? "+" : ""})
+                        </option>
+                      ))}
                   </select>
                 </label>
               </div>
@@ -3939,17 +4258,32 @@ function App() {
 
           {viewMode === "grid" ? (
             <section className="viewer-panel grid-panel" aria-label="Images">
+              {immichSource && immichWarning ? (
+                <p className="immich-photo-notice" role="status">
+                  {immichWarning}
+                </p>
+              ) : null}
               <ThumbnailGrid
-                key={directoryPath}
+                key={directoryPath || `immich:${immichSource?.albumId}`}
                 cells={gridCells}
                 focusCellId={gridFocusPairId}
                 emptyMessage={getEmptyFilterMessage(imageFilter, pairs.length)}
                 onOpen={openPairInReview}
                 onRotate={rotateFromGrid}
                 canRotate={!isUploading}
+                showsRotation={!immichSource}
                 selectedIds={selectedGridIds}
                 onToggleSelect={toggleGridSelection}
               />
+              {immichCursor ? (
+                <LoadMorePhotos
+                  // A filter may match nothing for many pages, so then only the button loads more.
+                  isAutomatic={imageFilter === "all" && !loadMoreError}
+                  isLoading={isLoadingMore}
+                  error={loadMoreError}
+                  onLoad={loadMoreImmichPhotos}
+                />
+              ) : null}
             </section>
           ) : viewMode === "review" ? (
             <>
@@ -3973,7 +4307,7 @@ function App() {
                         onKeyDown={(event) =>
                           void handleDateKeyDown(event, "month")
                         }
-                        disabled={isPersistingRotation || isUploading}
+                        disabled={isEditLocked}
                       />
                       <span aria-hidden="true">/</span>
                       <input
@@ -3991,7 +4325,7 @@ function App() {
                         onKeyDown={(event) =>
                           void handleDateKeyDown(event, "day")
                         }
-                        disabled={isPersistingRotation || isUploading}
+                        disabled={isEditLocked}
                       />
                       <span aria-hidden="true">/</span>
                       <input
@@ -4009,7 +4343,7 @@ function App() {
                         onKeyDown={(event) =>
                           void handleDateKeyDown(event, "year")
                         }
-                        disabled={isPersistingRotation || isUploading}
+                        disabled={isEditLocked}
                       />
                     </div>
                   </fieldset>
@@ -4028,7 +4362,7 @@ function App() {
                       onKeyDown={(event) =>
                         void handleDescriptionKeyDown(event)
                       }
-                      disabled={isPersistingRotation || isUploading}
+                      disabled={isEditLocked}
                     />
                   </label>
 
@@ -4052,8 +4386,7 @@ function App() {
                             className="secondary-button ai-icon-button"
                             onClick={() => void handleAiTask(task)}
                             disabled={
-                              isPersistingRotation ||
-                              isUploading ||
+                              isEditLocked ||
                               (aiGeneration !== null &&
                                 (!isRunning ||
                                   aiGeneration.pairId !== selectedPair?.id))
@@ -4157,7 +4490,7 @@ function App() {
                                 type="button"
                                 className="ai-suggestion-chip"
                                 onClick={() => acceptAiTags([tag])}
-                                disabled={isPersistingRotation || isUploading}
+                                disabled={isEditLocked}
                                 aria-label={`Add tag ${tag}`}
                               >
                                 <span aria-hidden="true">+</span> {tag}
@@ -4170,7 +4503,7 @@ function App() {
                                 onClick={() =>
                                   acceptAiTags(visibleAiSuggestions.tags)
                                 }
-                                disabled={isPersistingRotation || isUploading}
+                                disabled={isEditLocked}
                               >
                                 Add all
                               </button>
@@ -4206,7 +4539,7 @@ function App() {
                                     acceptAiLocation(place);
                                   }
                                 }}
-                                disabled={isPersistingRotation || isUploading}
+                                disabled={isEditLocked}
                               >
                                 Set location
                               </button>
@@ -4266,7 +4599,7 @@ function App() {
                             selectedTags={metadata.tags}
                             onAdd={addTag}
                             placeholder="Type a new tag"
-                            disabled={isPersistingRotation || isUploading}
+                            disabled={isEditLocked}
                             lookupError={immichTagError}
                           />
                           {metadata.tags.length ? (
@@ -4279,7 +4612,7 @@ function App() {
                                   key={tag.toLocaleLowerCase()}
                                   type="button"
                                   onClick={() => toggleTag(tag)}
-                                  disabled={isPersistingRotation || isUploading}
+                                  disabled={isEditLocked}
                                   aria-label={`Remove ${tag}`}
                                 >
                                   {tag} <span aria-hidden="true">&times;</span>
@@ -4305,9 +4638,7 @@ function App() {
                                         tag.toLocaleLowerCase(),
                                     )}
                                     onChange={() => toggleTag(tag)}
-                                    disabled={
-                                      isPersistingRotation || isUploading
-                                    }
+                                    disabled={isEditLocked}
                                   />
                                   <span>{tag}</span>
                                 </label>
@@ -4329,45 +4660,54 @@ function App() {
                           <label htmlFor="image-location">Location</label>
                         </h3>
                         <LocationPicker
+                          canClear={!(immichSource && hasStoredLocation)}
                           id="image-location"
                           value={metadata.location}
                           onChange={updateLocation}
-                          disabled={isPersistingRotation || isUploading}
+                          disabled={isEditLocked}
                         />
                       </section>
                     </div>
                   ) : null}
 
-                  <div className="do-not-upload">
-                    <button
-                      type="button"
-                      className={`secondary-button do-not-upload-toggle${
-                        selectedPair?.doNotUpload
-                          ? " do-not-upload-toggle--active"
-                          : ""
-                      }`}
-                      aria-label="Do not upload"
-                      aria-pressed={selectedPair?.doNotUpload ?? false}
-                      aria-describedby="do-not-upload-help"
-                      title="Do not upload (Space)"
-                      onClick={() => void toggleDoNotUpload()}
-                      disabled={!selectedPair || isImageControlLocked}
-                    >
-                      <svg
-                        className="do-not-upload-icon"
-                        viewBox="0 0 24 24"
-                        aria-hidden="true"
-                        focusable="false"
+                  {immichSource ? null : (
+                    <div className="do-not-upload">
+                      <button
+                        type="button"
+                        className={`secondary-button do-not-upload-toggle${
+                          selectedPair?.doNotUpload
+                            ? " do-not-upload-toggle--active"
+                            : ""
+                        }`}
+                        aria-label="Do not upload"
+                        aria-pressed={selectedPair?.doNotUpload ?? false}
+                        aria-describedby="do-not-upload-help"
+                        title="Do not upload (Space)"
+                        onClick={() => void toggleDoNotUpload()}
+                        disabled={!selectedPair || isImageControlLocked}
                       >
-                        <path d="M12 16V5M7 10l5-5 5 5M5 19h14M4 4l16 16" />
-                      </svg>
-                    </button>
-                    <span id="do-not-upload-help" className="visually-hidden">
-                      Press Space to toggle. Flagged files are renamed with
-                      &ldquo;_exclude&rdquo; and skipped by Immich uploads.
-                    </span>
-                  </div>
+                        <svg
+                          className="do-not-upload-icon"
+                          viewBox="0 0 24 24"
+                          aria-hidden="true"
+                          focusable="false"
+                        >
+                          <path d="M12 16V5M7 10l5-5 5 5M5 19h14M4 4l16 16" />
+                        </svg>
+                      </button>
+                      <span id="do-not-upload-help" className="visually-hidden">
+                        Press Space to toggle. Flagged files are renamed with
+                        &ldquo;_exclude&rdquo; and skipped by Immich uploads.
+                      </span>
+                    </div>
+                  )}
                 </div>
+
+                {immichNotice ? (
+                  <p className="immich-photo-notice" role="status">
+                    {immichNotice}
+                  </p>
+                ) : null}
 
                 {selectedPair?.excludeMismatch ? (
                   <p className="do-not-upload-warning" role="status">
@@ -4439,7 +4779,10 @@ function App() {
                       disabled={isImageControlLocked}
                       aria-label={`Go to image number, current image ${selectedIndex + 1} of ${displayPairs.length}`}
                     />
-                    <span aria-hidden="true">/ {displayPairs.length}</span>
+                    <span aria-hidden="true">
+                      / {displayPairs.length}
+                      {immichCursor ? "+" : ""}
+                    </span>
                   </label>
                   <button
                     type="button"
@@ -4455,7 +4798,10 @@ function App() {
 
                 <div
                   className={`image-stack${
-                    !selectedPair || !selectedPair.backPath || isExpanded
+                    !selectedPair ||
+                    (!selectedPair.backPath &&
+                      !selectedPair.stackedPhotos?.length) ||
+                    isExpanded
                       ? " image-stack--single"
                       : ""
                   }${isExpanded ? " image-stack--expanded" : ""}`}
@@ -4531,7 +4877,7 @@ function App() {
                         </div>
                         {selectedPair &&
                         (isSelectedVideo || isShowingLiveVideo) &&
-                        window.electronAPI ? (
+                        getPhotoApi() ? (
                           <SelectedVideo
                             key={`${selectedPair.id}-${isShowingLiveVideo ? "live" : "video"}`}
                             pair={selectedPair}
@@ -4564,22 +4910,30 @@ function App() {
                       {selectedPair && selectedPair.backPath ? (
                         <div className="image-card">
                           <div className="image-card-header">
-                            <div className="image-label">Back image</div>
+                            <div className="image-label">
+                              {immichSource && !selectedPair.isBackLinked
+                                ? "Stacked photo 2"
+                                : "Back image"}
+                            </div>
                             <div className="image-actions">
-                              <button
-                                type="button"
-                                onClick={() => rotateImage("back", -90)}
-                                disabled={isImageControlLocked}
-                              >
-                                Rotate left
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => rotateImage("back", 90)}
-                                disabled={isImageControlLocked}
-                              >
-                                Rotate right
-                              </button>
+                              {immichSource ? null : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => rotateImage("back", -90)}
+                                    disabled={isImageControlLocked}
+                                  >
+                                    Rotate left
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => rotateImage("back", 90)}
+                                    disabled={isImageControlLocked}
+                                  >
+                                    Rotate right
+                                  </button>
+                                </>
+                              )}
                               <button
                                 type="button"
                                 onClick={toggleExpanded}
@@ -4606,6 +4960,36 @@ function App() {
                           />
                         </div>
                       ) : null}
+
+                      {selectedPair?.stackedPhotos?.map((photo, index) => (
+                        <div className="image-card" key={photo.path}>
+                          <div className="image-card-header">
+                            <div className="image-label">
+                              Stacked photo{" "}
+                              {index + (selectedPair.backPath ? 3 : 2)}
+                            </div>
+                            <div className="image-actions">
+                              <button
+                                type="button"
+                                onClick={toggleExpanded}
+                                disabled={isImageControlLocked}
+                              >
+                                {isExpanded ? "Collapse" : "Expand"}
+                              </button>
+                            </div>
+                          </div>
+                          <MagnifiedImage
+                            filePath={
+                              readyPairId === selectedPair.id ? photo.path : ""
+                            }
+                            version={photo.version}
+                            altText={photo.label}
+                            rotation={0}
+                            isExpanded={isExpanded}
+                            collapsedHeight={collapsedImageHeight}
+                          />
+                        </div>
+                      ))}
                     </>
                   ) : (
                     <p role="status">
@@ -5071,6 +5455,21 @@ function App() {
       )}
 
       {confirmDialog}
+      <ImmichSourceDialog
+        isOpen={isImmichDialogOpen}
+        connection={{
+          serverUrl: immichSettings.serverUrl,
+          userApiKey: immichSettings.userApiKey,
+        }}
+        managed={{
+          serverUrl: Boolean(managedImmichFields?.serverUrl),
+          userApiKey: Boolean(managedImmichFields?.userApiKey),
+        }}
+        loadAlbums={async () => (await getPhotoApi()?.listImmichAlbums()) ?? []}
+        saveConnection={saveImmichConnection}
+        onSelect={(selection) => void openImmichSource(selection, immichOrder)}
+        onCancel={() => setIsImmichDialogOpen(false)}
+      />
       <CompressionSummaryDialog
         summary={compressionSummary?.summary ?? null}
         isCompressOnly={compressionSummary?.isCompressOnly ?? false}
@@ -5112,6 +5511,11 @@ function App() {
       />
       <SetFolderDateModal
         isOpen={isSelectedDateModalOpen}
+        note={
+          immichSource
+            ? "The date is saved to Immich. Each photo keeps its time of day, description and tags."
+            : undefined
+        }
         totalCount={pairs.length}
         nestedFolderCount={null}
         selectedCount={selectedGridIds.size}

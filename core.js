@@ -238,10 +238,11 @@ const normalizeImmichTags = (value) => {
  * Ensures required fields are present and values are within acceptable ranges.
  * Throws errors for invalid URLs, missing API keys, or out-of-range values.
  * @param {*} settings - The raw settings object (may be undefined).
+ * @param {{requiresAlbum?: boolean}} [options] - Whether a target album is needed, as it is for uploads.
  * @returns {{serverUrl: string, userApiKey: string, adminApiKey: string, albumName: string, tags: string, pauseImmichJobs: boolean, concurrentTasks: number}}
  * @throws {Error} If URL is invalid, required keys are missing, or values are out of range.
  */
-const normalizeImmichSettings = (settings) => {
+const normalizeImmichSettings = (settings, { requiresAlbum = true } = {}) => {
   const normalizedSettings = {
     serverUrl: String(settings?.serverUrl ?? "")
       .trim()
@@ -274,7 +275,7 @@ const normalizeImmichSettings = (settings) => {
     throw new Error("Enter an admin API key or turn off pausing Immich jobs.");
   }
 
-  if (!normalizedSettings.albumName) {
+  if (requiresAlbum && !normalizedSettings.albumName) {
     throw new Error("Enter the target album name.");
   }
 
@@ -2293,7 +2294,10 @@ const saveImmichSettings = async (
   settings,
   { managedFields = [] } = {},
 ) => {
-  const normalizedSettings = normalizeImmichSettings(settings);
+  // Browsing Immich needs only the connection, which can be saved before any upload is set up.
+  const normalizedSettings = normalizeImmichSettings(settings, {
+    requiresAlbum: settings?.connectionOnly !== true,
+  });
   const unmanagedSettings = { ...normalizedSettings };
   for (const field of managedFields) {
     unmanagedSettings[field] = "";
@@ -4355,6 +4359,7 @@ export {
   defaultThumbnailSize,
   folderStateFileName,
   getGroupKey,
+  getSideFromFileName,
   getImagePreview,
   getImageVersion,
   getImmichFailureHints,

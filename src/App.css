@@ -1328,3 +1328,22 @@
 .ai-suggestions-dismiss:hover {
   background: rgba(148, 163, 184, 0.2);
 }
+
+/* The end of the grid while Immich has more photos. */
+.load-more-photos {
+  display: grid;
+  justify-items: center;
+  gap: 0.5rem;
+  padding: 1.25rem 0 0.5rem;
+}
+
+.load-more-photos p {
+  margin: 0;
+  color: #fca5a5;
+}
+
+.immich-photo-notice {
+  margin: 0.75rem 0 0;
+  color: #94a3b8;
+  font-size: 0.85rem;
+}

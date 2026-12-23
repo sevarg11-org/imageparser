@@ -1,4 +1,5 @@
 import type { DirectoryListing } from "./DirectoryBrowser";
+import type { ImmichUpdateResult } from "./immichSource";
 import type { Place } from "./placeTypes";
 
 type ImageParserApi = NonNullable<Window["electronAPI"]>;
@@ -40,6 +41,9 @@ const loadDirectoryListing = (directoryPath: string | null) => {
     : "";
   return requestJson<DirectoryListing>(`api/browse${query}`);
 };
+
+const getImmichMediaUrl = (assetId: string, kind: string, version: string) =>
+  `api/immich-media?${new URLSearchParams({ id: assetId, kind, v: version }).toString()}`;
 
 // Mirrors the Electron preload bridge so App.tsx works unchanged when served over HTTP.
 const createWebApi = (): ImageParserApi => ({
@@ -96,6 +100,23 @@ const createWebApi = (): ImageParserApi => ({
     }),
   loadImmichSettings: () => requestJson("api/immich-settings"),
   saveImmichSettings: (settings) => postJson("api/immich-settings", settings),
+  // Blank form values make the server use the saved (or managed) connection.
+  listImmichAlbums: () =>
+    loadImmichAlbums({ serverUrl: "", userApiKey: "" }, true),
+  listImmichTags: () => loadImmichTags({ serverUrl: "", userApiKey: "" }, true),
+  listImmichPhotos: (request) => postJson("api/immich-photos", request),
+  readImmichMetadata: (assetId) =>
+    postJson("api/immich-photo-metadata", { assetId }),
+  updateImmichPhotos: async (request) =>
+    (
+      await postJson<{ results: ImmichUpdateResult[] }>(
+        "api/update-immich-photos",
+        request,
+      )
+    ).results,
+  getImmichPreviewUrl: async (assetId, version) =>
+    getImmichMediaUrl(assetId, "preview", version),
+  getImmichMediaUrl,
   uploadToImmich: (settings, directoryPath, recursive) =>
     postJson("api/upload-to-immich", { settings, directoryPath, recursive }),
   compressVideos: (settings, directoryPath, recursive) =>

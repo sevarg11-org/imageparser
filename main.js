@@ -35,6 +35,13 @@ import {
 } from "./core.js";
 import fs from "node:fs/promises";
 import { createGeocoder } from "./geocoder.js";
+import { fetchImmichAlbums, fetchImmichTags } from "./immichLookup.js";
+import {
+  listImmichPhotos,
+  openImmichMedia,
+  readImmichMetadata,
+  updateImmichPhotos,
+} from "./immichLibrary.js";
 import { parseByteRange, videoContentTypes } from "./videoMedia.js";
 
 /**
@@ -123,8 +130,24 @@ const thumbnailScheme = "imageparser-thumb";
  */
 const videoScheme = "imageparser-video";
 
+/**
+ * The read-only URL scheme that serves thumbnails, previews and videos of photos in Immich. The main process
+ * adds the API key, so the renderer never needs it. The preload script builds its URLs.
+ * @type {string}
+ */
+const immichScheme = "imageparser-immich";
+
 // Custom schemes must be registered before the app is ready.
 protocol.registerSchemesAsPrivileged([
+  {
+    scheme: immichScheme,
+    privileges: {
+      standard: true,
+      secure: true,
+      stream: true,
+      supportFetchAPI: true,
+    },
+  },
   { scheme: thumbnailScheme, privileges: { standard: true, secure: true } },
   {
     scheme: videoScheme,
@@ -249,6 +272,49 @@ const handleVideoRequest = async (request) => {
     status: range ? 206 : 200,
     headers: responseHeaders,
   });
+};
+
+const loadImmichConnection = () =>
+  loadImmichSettings(getSettingsDirectory(), safeStorageCodec);
+
+/**
+ * Serves media of a photo in Immich. Only GET and HEAD requests are answered; nothing can be written.
+ * @param {Request} request - The protocol request; `id` and `kind` are query parameters.
+ * @returns {Promise<Response>} The media, or an empty error response.
+ */
+const handleImmichMediaRequest = async (request) => {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response(null, { status: 400 });
+  }
+  const { searchParams } = new URL(request.url);
+  try {
+    const media = await openImmichMedia(await loadImmichConnection(), {
+      assetId: searchParams.get("id"),
+      kind: searchParams.get("kind"),
+      range: request.headers.get("range"),
+      signal: request.signal,
+    });
+    return new Response(request.method === "HEAD" ? null : media.body, {
+      status: media.status,
+      headers: { ...media.headers, "Cache-Control": "private, max-age=86400" },
+    });
+  } catch {
+    return new Response(null, { status: 502 });
+  }
+};
+
+/**
+ * Loads a photo's preview from Immich as a data URL, which the renderer may draw to a canvas for the AI model.
+ * @param {string} assetId - The photo.
+ * @returns {Promise<string>} The data URL.
+ */
+const getImmichPreviewDataUrl = async (assetId) => {
+  const media = await openImmichMedia(await loadImmichConnection(), {
+    assetId,
+    kind: "preview",
+  });
+  const bytes = Buffer.from(await new Response(media.body).arrayBuffer());
+  return `data:${media.headers["content-type"]};base64,${bytes.toString("base64")}`;
 };
 
 /**
@@ -390,6 +456,7 @@ const createMainWindow = () => {
 app.whenReady().then(() => {
   protocol.handle(thumbnailScheme, handleThumbnailRequest);
   protocol.handle(videoScheme, handleVideoRequest);
+  protocol.handle(immichScheme, handleImmichMediaRequest);
   configurePreviewCache({
     directory: path.join(getSettingsDirectory(), "preview-cache"),
   });
@@ -565,6 +632,28 @@ ipcMain.handle("apply-image-rotations", (_event, request) =>
  */
 ipcMain.handle("load-immich-settings", () =>
   loadImmichSettings(getSettingsDirectory(), safeStorageCodec),
+);
+
+/**
+ * IPC handlers for browsing and editing photos in Immich, with the saved connection.
+ */
+ipcMain.handle("immich-albums", async () =>
+  fetchImmichAlbums(await loadImmichConnection()),
+);
+ipcMain.handle("immich-tags", async () =>
+  fetchImmichTags(await loadImmichConnection()),
+);
+ipcMain.handle("immich-photos", async (_event, request) =>
+  listImmichPhotos(await loadImmichConnection(), request),
+);
+ipcMain.handle("immich-photo-metadata", async (_event, assetId) =>
+  readImmichMetadata(await loadImmichConnection(), assetId),
+);
+ipcMain.handle("update-immich-photos", async (_event, request) =>
+  updateImmichPhotos(await loadImmichConnection(), request),
+);
+ipcMain.handle("immich-preview-data-url", (_event, assetId) =>
+  getImmichPreviewDataUrl(assetId),
 );
 
 /**

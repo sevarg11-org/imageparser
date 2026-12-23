@@ -21,6 +21,9 @@ Image Parser is a desktop and web application for reviewing paired images (A/B s
   server or API key. Try it on a copy of a folder first. H.264 is the default because every browser plays it and
   Immich, with its default transcoding settings, plays it as uploaded. H.265 files are smaller, but browsers
   without H.265 support (such as Brave on some computers) play only their sound, and Immich stores an extra H.264 copy of each for playback.
+- **Edit photos already in Immich**: Open an Immich album, or your whole library, instead of a folder, and review it
+  in the same grid and editor. Changes to the date, description, tags and location are written straight to Immich.
+  See [Photos in Immich](#photos-in-immich).
 - **AI Descriptions, Tags and Places (optional)**: In Review, the robot button fills the Description field using a
   vision model on your own computer or network ([LM Studio](https://lmstudio.ai) 0.4.0+ or
   [Ollama](https://ollama.com)), and the tag button suggests existing tags and, when the model is confident, a
@@ -350,6 +353,32 @@ Access at `http://localhost:8080`.
 - API keys are encrypted at rest using AES-256-GCM with per-request authentication.
 - Keys set by `IMMICH_ADMIN_API_KEY` or an Authentik `immich_api_key` attribute are never returned to the browser
   or saved to `/config`.
+
+## Photos in Immich
+
+Click **Open Immich** and choose an album, or **All photos**. The first time, enter the Immich server URL and an API
+key; they are stored encrypted, like the upload settings, and are shared with them. The albums listed are the ones
+you own or can add photos to.
+
+The API key needs these permissions: `user.read`, `album.read`, `asset.read`, `asset.view`, `asset.update`,
+`stack.read`, `tag.read`, `tag.create` and `tag.asset`. Immich 2, 3 and 4 are supported.
+
+Editing works as it does for a folder: changes are saved when you move to another photo or go back to the grid, and
+Set date, Add tags and Set location work on selected photos. Differences from a folder:
+
+- **Only what you change is written.** Opening a photo writes nothing, and fields you leave alone keep their value in
+  Immich. A new date keeps the photo's time of day and time zone.
+- **Stacks** are shown as one item: the stack's main photo first, then the others. When the second photo is the
+  scanned back of the first (`name_a` and `name_b`), changes are saved to both. In any other stack only the main
+  photo is changed.
+- **Locations** can be set or replaced but not removed, because Immich's API cannot remove one. Immich names the place
+  itself from the coordinates.
+- **Other people's photos** in a shared album can be viewed but not changed.
+- Rotating, "Do not upload", processed state and uploading apply to folders only. Photos are sorted by date taken and
+  load in pages as you scroll.
+
+The photos and the API key pass through the Image Parser server (or the desktop app); the browser never contacts
+Immich directly.
 
 ## AI Descriptions
 

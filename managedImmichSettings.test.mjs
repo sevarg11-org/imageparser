@@ -210,3 +210,25 @@ test("saving never writes managed values, not even encrypted", async () => {
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+test("the connection can be saved before an upload album is chosen, but an upload still needs one", async () => {
+  const directory = await fs.mkdtemp(
+    path.join(os.tmpdir(), "imageparser-connection-"),
+  );
+  try {
+    const settings = { ...savedSettings, albumName: "" };
+    await assert.rejects(
+      saveImmichSettings(directory, testCodec, settings),
+      /target album/,
+    );
+    await saveImmichSettings(directory, testCodec, {
+      ...settings,
+      connectionOnly: true,
+    });
+    const loaded = await loadImmichSettings(directory, testCodec);
+    assert.equal(loaded.userApiKey, "saved-user-key");
+    assert.equal(loaded.albumName, "");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});

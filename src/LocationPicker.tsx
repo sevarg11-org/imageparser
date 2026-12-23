@@ -15,6 +15,8 @@ type LocationPickerProps = {
   disabled: boolean;
   /** Puts the search field above the chosen place instead of beside it, for narrow dialogs. */
   stacked?: boolean;
+  /** False when the chosen place can be replaced but not removed, as with one stored in Immich. */
+  canClear?: boolean;
 };
 
 /**
@@ -28,6 +30,7 @@ function LocationPicker({
   onChange,
   disabled,
   stacked = false,
+  canClear = true,
 }: LocationPickerProps) {
   const generatedId = useId();
   const resultsId = `${generatedId}-results`;
@@ -158,7 +161,15 @@ function LocationPicker({
           </button>
         </div>
 
-        {value ? (
+        {value && !canClear ? (
+          <p
+            className="field-help"
+            title={`${value.latitude.toFixed(4)}, ${value.longitude.toFixed(4)}`}
+          >
+            <strong>{value.name || "Chosen place"}</strong> (Immich can replace
+            a location, but not remove it.)
+          </p>
+        ) : value ? (
           <div className="selected-tags" aria-label="Chosen location">
             <button
               type="button"
