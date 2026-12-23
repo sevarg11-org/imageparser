@@ -1180,3 +1180,115 @@
   font-size: 0.85rem;
   overflow-wrap: anywhere;
 }
+
+/* AI description: Generate button, settings button, and its status line under the Description field. */
+.ai-describe {
+  display: grid;
+  gap: 6px;
+  margin-top: -4px;
+}
+
+.ai-describe-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.ai-describe-button {
+  flex: 1 1 auto;
+}
+
+.ai-settings-button {
+  flex: 0 0 auto;
+  padding-inline: 12px;
+}
+
+.ai-describe-status {
+  font-size: 0.85rem;
+  color: #bfdbfe;
+}
+
+.ai-describe-error {
+  font-size: 0.85rem;
+  color: #fca5a5;
+  overflow-wrap: anywhere;
+}
+
+/* AI suggestions: tags and a place to accept, on their own row under the metadata fields. */
+.ai-suggestions {
+  grid-column: 1 / -1;
+  position: relative;
+  display: grid;
+  gap: 10px;
+  padding: 12px 44px 12px 14px;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  border-radius: 12px;
+  background: rgba(30, 58, 138, 0.18);
+}
+
+.ai-suggestion-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.ai-suggestion-label {
+  flex: 0 0 auto;
+  min-width: 140px;
+  font-weight: 600;
+  color: #dfeaf7;
+}
+
+.ai-suggestion-chips,
+.ai-suggestion-place {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-suggestion-chip {
+  padding: 4px 12px;
+  border: 1px dashed rgba(147, 197, 253, 0.7);
+  border-radius: 999px;
+  background: transparent;
+  color: #bfdbfe;
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.ai-suggestion-chip:hover:not(:disabled) {
+  border-style: solid;
+  background: rgba(59, 130, 246, 0.2);
+}
+
+.ai-suggestion-action {
+  padding: 4px 12px;
+  font-size: 0.85rem;
+}
+
+.ai-suggestion-evidence {
+  display: block;
+  font-size: 0.8rem;
+  opacity: 0.75;
+}
+
+.ai-suggestions-dismiss {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 1.2rem;
+  cursor: pointer;
+}
+
+.ai-suggestions-dismiss:hover {
+  background: rgba(148, 163, 184, 0.2);
+}
