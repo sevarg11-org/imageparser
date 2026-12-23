@@ -32,6 +32,8 @@ export type ThumbnailGridCell = {
   isLivePhoto: boolean;
   /** A standalone video's length, or null when it is unknown or the cell is an image. */
   durationSeconds: number | null;
+  /** How many photos an Immich stack holds when it is more than a front and a back; otherwise 0. */
+  stackCount?: number;
 };
 
 /**
@@ -61,7 +63,10 @@ export const describeGridCell = (
     "imageLabel" | "date" | "isPaired" | "doNotUpload" | "isUnprocessed"
   > &
     Partial<
-      Pick<ThumbnailGridCell, "mediaType" | "isLivePhoto" | "durationSeconds">
+      Pick<
+        ThumbnailGridCell,
+        "mediaType" | "isLivePhoto" | "durationSeconds" | "stackCount"
+      >
     >,
 ) =>
   [
@@ -72,7 +77,11 @@ export const describeGridCell = (
       : "",
     cell.isLivePhoto ? "live photo" : "",
     cell.date ? `dated ${cell.date}` : "no date",
-    cell.isPaired ? "paired" : "",
+    cell.stackCount
+      ? `stack of ${cell.stackCount}`
+      : cell.isPaired
+        ? "paired"
+        : "",
     cell.doNotUpload ? "do not upload" : "",
     cell.isUnprocessed ? "unprocessed" : "",
   ]

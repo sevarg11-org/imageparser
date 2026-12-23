@@ -55,6 +55,22 @@ contextBridge.exposeInMainWorld("electronAPI", {
   loadImmichSettings: () => ipcRenderer.invoke("load-immich-settings"),
   saveImmichSettings: (settings) =>
     ipcRenderer.invoke("save-immich-settings", settings),
+  listImmichAlbums: () => ipcRenderer.invoke("immich-albums"),
+  listImmichTags: () => ipcRenderer.invoke("immich-tags"),
+  listImmichPhotos: (request) => ipcRenderer.invoke("immich-photos", request),
+  readImmichMetadata: (assetId) =>
+    ipcRenderer.invoke("immich-photo-metadata", assetId),
+  updateImmichPhotos: (request) =>
+    ipcRenderer.invoke("update-immich-photos", request),
+  getImmichPreviewUrl: (assetId) =>
+    ipcRenderer.invoke("immich-preview-data-url", assetId),
+  // Served by the read-only "imageparser-immich" protocol registered in main.js.
+  getImmichMediaUrl: (assetId, kind, version) =>
+    `imageparser-immich://media/?${new URLSearchParams({
+      id: assetId,
+      kind,
+      v: version,
+    }).toString()}`,
   uploadToImmich: (settings, directoryPath, recursive) =>
     ipcRenderer.invoke("upload-to-immich", settings, directoryPath, recursive),
   compressVideos: (settings, directoryPath, recursive) =>

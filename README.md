@@ -21,6 +21,15 @@ Image Parser is a desktop and web application for reviewing paired images (A/B s
   server or API key. Try it on a copy of a folder first. H.264 is the default because every browser plays it and
   Immich, with its default transcoding settings, plays it as uploaded. H.265 files are smaller, but browsers
   without H.265 support (such as Brave on some computers) play only their sound, and Immich stores an extra H.264 copy of each for playback.
+- **Edit photos already in Immich**: Open an Immich album, or your whole library, instead of a folder, and review it
+  in the same grid and editor. Changes to the date, description, tags and location are written straight to Immich.
+  See [Photos in Immich](#photos-in-immich).
+- **AI Descriptions, Tags and Places (optional)**: In Review, the robot button fills the Description field using a
+  vision model on your own computer or network ([LM Studio](https://lmstudio.ai) 0.4.0+ or
+  [Ollama](https://ollama.com)), and the tag button suggests existing tags and, when the model is confident, a
+  location. The browser
+  sends the photo (and its back, for any handwritten notes) straight to that server; nothing goes through the Image
+  Parser server. See [AI descriptions](#ai-descriptions).
 - **Image Rotation**: Apply rotation corrections to both file metadata and pixel data where supported.
 - **Videos and Live Photos**: `.mp4`, `.m4v`, `.mov`, `.webm` and `.mkv` files appear in the grid with a play badge
   and their length, and play in Review with seek-bar previews. An image and a video with the same name in the same
@@ -344,6 +353,73 @@ Access at `http://localhost:8080`.
 - API keys are encrypted at rest using AES-256-GCM with per-request authentication.
 - Keys set by `IMMICH_ADMIN_API_KEY` or an Authentik `immich_api_key` attribute are never returned to the browser
   or saved to `/config`.
+
+## Photos in Immich
+
+Click **Open Immich** and choose an album, or **All photos**. The first time, enter the Immich server URL and an API
+key; they are stored encrypted, like the upload settings, and are shared with them. The albums listed are the ones
+you own or can add photos to.
+
+The API key needs these permissions: `user.read`, `album.read`, `asset.read`, `asset.view`, `asset.update`,
+`stack.read`, `tag.read`, `tag.create` and `tag.asset`. Immich 2, 3 and 4 are supported.
+
+Editing works as it does for a folder: changes are saved when you move to another photo or go back to the grid, and
+Set date, Add tags and Set location work on selected photos. Differences from a folder:
+
+- **Only what you change is written.** Opening a photo writes nothing, and fields you leave alone keep their value in
+  Immich. A new date keeps the photo's time of day and time zone.
+- **Stacks** are shown as one item: the stack's main photo first, then the others. When the second photo is the
+  scanned back of the first (`name_a` and `name_b`), changes are saved to both. In any other stack only the main
+  photo is changed.
+- **Locations** can be set or replaced but not removed, because Immich's API cannot remove one. Immich names the place
+  itself from the coordinates.
+- **Other people's photos** in a shared album can be viewed but not changed.
+- Rotating, "Do not upload", processed state and uploading apply to folders only. Photos are sorted by date taken and
+  load in pages as you scroll.
+
+The photos and the API key pass through the Image Parser server (or the desktop app); the browser never contacts
+Immich directly.
+
+## AI Descriptions
+
+Two buttons beside the Description field in Review ask a vision model about the selected photo. Each runs on its
+own, so you can get tags and a location without touching the description, or the reverse. Clicking a running
+button cancels it.
+
+**Generate description** (the robot) asks the model to describe the photo. The text goes into the Description field, where you can edit it, and is saved like typed text. If the photo
+already has a description, it is sent to the model as facts to keep (names, places, events), and the improved text
+replaces it. A scanned back (`_b`) is sent as a second image, so notes written on it can be used.
+
+**Suggest tags and location** (the tag) leaves the description alone; the existing description is only sent as
+context. Its suggestions are shown under the fields with buttons to accept them; nothing is applied until you click:
+
+- **Tags**: the model is given the existing tags (Immich tags first, then recent sidecar tags) and may only pick from
+  them. Its answer is matched back to those tags (a full path, or a unique last segment, so `Dog` finds `Pets/Dog`),
+  and anything else is dropped, so AI suggestions never create new tags. Tags already on the photo are not
+  suggested. When Immich is not connected, only recent sidecar tags can be suggested.
+- **Location**: suggested only when the photo has no location yet and the model is highly confident, with evidence
+  such as a recognizable landmark, readable signs, or a place named on the back of the photo or in its description.
+  Medium- and low-confidence answers are dropped. The suggested name is looked up with the place search (the only
+  part that goes through the Image Parser server, as a place name, never the photo), and **Set location** uses the
+  match.
+
+Everything runs in the browser: the page loads the preview, converts it to JPEG, and calls the model server's
+OpenAI-compatible `/v1/chat/completions` directly. The server address is set with the gear button (**AI settings**) and saved in that
+browser only, so each user can point at the model on their own computer.
+
+Setup:
+
+- **LM Studio** (0.4.0+): download a vision model (for example `qwen/qwen3-vl-8b` or `google/gemma-4-12b`), start
+  the server in the Developer tab, and turn on **Enable CORS** in its server settings. Use `http://localhost:1234`.
+  If the model is not loaded, Image Parser loads it through LM Studio's `/api/v1/models/load`.
+- **Ollama**: `ollama pull qwen3-vl:8b` (or another vision model), then start Ollama with `OLLAMA_ORIGINS` set to
+  the Image Parser address, for example `OLLAMA_ORIGINS=https://photos.example.com`. Use `http://localhost:11434`.
+
+Browser limits for a hosted (HTTPS) Image Parser:
+
+- `http://localhost` works, because browsers treat it as secure. A plain-HTTP address on the network, such as
+  `http://192.168.1.20:1234`, is blocked as mixed content; put that server behind HTTPS instead.
+- Chrome and Edge may ask once for permission to let the site reach devices on your local network. Allow it.
 
 ## Metadata Operations
 

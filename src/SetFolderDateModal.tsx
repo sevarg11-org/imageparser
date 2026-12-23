@@ -14,6 +14,8 @@ type SetFolderDateModalProps = {
   nestedFolderCount: number | null;
   /** The number of chosen groups when dating a selection instead of the folder. */
   selectedCount?: number;
+  /** Replaces the note about XMP files, for photos that have none. */
+  note?: string;
   onConfirm: (date: string) => void;
   onClose: () => void;
   isSubmitting?: boolean;
@@ -23,6 +25,7 @@ const SetFolderDateDialogContent = ({
   totalCount,
   nestedFolderCount,
   selectedCount,
+  note,
   onConfirm,
   onClose,
   isSubmitting,
@@ -190,9 +193,10 @@ const SetFolderDateDialogContent = ({
         ) : null}
 
         <p className="set-folder-date-note">
-          {selectedCount === undefined
-            ? "Images that already have an XMP sidecar file will be skipped."
-            : "Each photo keeps its description and tags. An XMP sidecar file is created for photos without one."}
+          {note ??
+            (selectedCount === undefined
+              ? "Images that already have an XMP sidecar file will be skipped."
+              : "Each photo keeps its description and tags. An XMP sidecar file is created for photos without one.")}
         </p>
       </div>
 
@@ -227,6 +231,7 @@ export const SetFolderDateModal = ({
   totalCount,
   nestedFolderCount,
   selectedCount,
+  note,
   onConfirm,
   onClose,
   isSubmitting = false,
@@ -240,6 +245,7 @@ export const SetFolderDateModal = ({
       totalCount={totalCount}
       nestedFolderCount={nestedFolderCount}
       selectedCount={selectedCount}
+      note={note}
       onConfirm={onConfirm}
       onClose={onClose}
       isSubmitting={isSubmitting}

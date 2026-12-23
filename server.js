@@ -9,6 +9,7 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import {
@@ -75,6 +76,13 @@ import {
   fetchImmichTags,
   ImmichLookupError,
 } from "./immichLookup.js";
+import {
+  fetchStackIndex,
+  listImmichPhotos,
+  openImmichMedia,
+  readImmichMetadata,
+  updateImmichPhotos,
+} from "./immichLibrary.js";
 import { createServerLogger } from "./serverLogger.js";
 import { parseByteRange, videoContentTypes } from "./videoMedia.js";
 
@@ -1004,6 +1012,7 @@ const runGeocoder = async (call) => {
 
 const albumCache = createLookupCache();
 const tagCache = createLookupCache();
+const stackCache = createLookupCache();
 
 /**
  * Runs an Immich lookup with the signed-in user's stored settings and managed values. Lookup failures become
@@ -1086,11 +1095,7 @@ const cachedImmichLookup = async (
     immichConfig,
     body?.settings,
   );
-  const cacheKey = [
-    request.user.userKey || "default",
-    settings.serverUrl,
-    createHash("sha256").update(settings.userApiKey).digest("hex"),
-  ].join("|");
+  const cacheKey = getImmichCacheKey(request.user, settings);
   if (body?.refresh === true) {
     cache.delete(cacheKey);
   }
@@ -1107,6 +1112,97 @@ const cachedImmichLookup = async (
   );
   cache.set(cacheKey, result);
   return result;
+};
+
+/**
+ * Names a lookup's cache entry by user, server and a hash of the key, so one account never sees another's.
+ * @param {Object} user - The request's user context.
+ * @param {{serverUrl: string, userApiKey: string}} settings - The connection.
+ * @returns {string} The cache key.
+ */
+const getImmichCacheKey = (user, settings) =>
+  [
+    user.userKey || "default",
+    settings.serverUrl,
+    createHash("sha256").update(settings.userApiKey).digest("hex"),
+  ].join("|");
+
+/**
+ * Lists a page of Immich photos. The stacks are reloaded for a first page and reused for the ones after it.
+ * @param {Object} user - The request's user context.
+ * @param {Object} settings - The connection.
+ * @param {Object} body - The requested album, order and cursor.
+ * @returns {ReturnType<typeof listImmichPhotos>} The page.
+ */
+const listPhotosWithCachedStacks = (user, settings, body) => {
+  const cacheKey = getImmichCacheKey(user, settings);
+  return listImmichPhotos(settings, body, {
+    loadStacks: async () => {
+      const cached = body?.cursor ? stackCache.get(cacheKey) : undefined;
+      if (cached) {
+        return cached;
+      }
+      const stacks = await fetchStackIndex(settings);
+      stackCache.set(cacheKey, stacks);
+      return stacks;
+    },
+  });
+};
+
+/**
+ * Streams a thumbnail, preview or video of an Immich photo to the browser, with the user's key added here.
+ * @param {IncomingMessage} request - The HTTP request (GET or HEAD).
+ * @param {ServerResponse} response - The HTTP response object.
+ * @param {URL} url - The parsed URL; `id` is the photo, `kind` the media and `v` its version.
+ * @param {Object} secretCodec - Object with encrypt and decrypt methods.
+ * @param {Object} immichConfig - Immich settings managed by the environment.
+ * @returns {Promise<void>}
+ */
+const handleImmichMedia = async (
+  request,
+  response,
+  url,
+  secretCodec,
+  immichConfig,
+) => {
+  // Scrolling past a thumbnail or seeking in a video drops the connection; stop loading from Immich then.
+  const controller = new AbortController();
+  response.once("close", () => controller.abort());
+  try {
+    const media = await runImmichLookup(
+      request.user,
+      secretCodec,
+      immichConfig,
+      (settings) =>
+        openImmichMedia(settings, {
+          assetId: url.searchParams.get("id"),
+          kind: url.searchParams.get("kind"),
+          range: request.headers.range,
+          signal: controller.signal,
+        }),
+    );
+    response.writeHead(media.status, {
+      ...media.headers,
+      // The version in the URL follows the picture, and the key decides who may see it, so keep it private.
+      "Cache-Control": "private, max-age=86400",
+      "X-Content-Type-Options": "nosniff",
+    });
+    if (request.method === "HEAD" || !media.body) {
+      await media.body?.cancel();
+      response.end();
+      return;
+    }
+    await pipeline(Readable.fromWeb(media.body), response);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return;
+    }
+    if (!response.headersSent) {
+      throw error;
+    }
+    logger.warn("Streaming from Immich failed.", error);
+    response.destroy();
+  }
 };
 
 /**
@@ -1158,6 +1254,36 @@ const createApiRoutes = (secretCodec, immichConfig) => ({
         secretCodec,
         immichConfig,
         fetchImmichTags,
+      ),
+    };
+  },
+  // Photos already in Immich. These use the saved connection only, since image URLs cannot carry a key.
+  "POST /api/immich-photos": async (request) => {
+    const body = await readJsonBody(request);
+    return runImmichLookup(
+      request.user,
+      secretCodec,
+      immichConfig,
+      (settings) => listPhotosWithCachedStacks(request.user, settings, body),
+    );
+  },
+  "POST /api/immich-photo-metadata": async (request) => {
+    const body = await readJsonBody(request);
+    return runImmichLookup(
+      request.user,
+      secretCodec,
+      immichConfig,
+      (settings) => readImmichMetadata(settings, body.assetId),
+    );
+  },
+  "POST /api/update-immich-photos": async (request) => {
+    const body = await readJsonBody(request);
+    return {
+      results: await runImmichLookup(
+        request.user,
+        secretCodec,
+        immichConfig,
+        (settings) => updateImmichPhotos(settings, body),
       ),
     };
   },
@@ -1633,6 +1759,20 @@ const createRequestHandler = ({
         url.pathname === "/api/video"
       ) {
         await handleVideo(request, response, url);
+        return;
+      }
+
+      if (
+        (request.method === "GET" || request.method === "HEAD") &&
+        url.pathname === "/api/immich-media"
+      ) {
+        await handleImmichMedia(
+          request,
+          response,
+          url,
+          secretCodec,
+          immichConfig,
+        );
         return;
       }
 

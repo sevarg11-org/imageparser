@@ -1,0 +1,88 @@
+.immich-source-dialog {
+  width: min(560px, calc(100vw - 2rem));
+}
+
+.immich-source-connection {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.immich-source-connection label {
+  display: grid;
+  gap: 0.35rem;
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+/* Matches the app's metadata and Immich panel fields. */
+.immich-source-dialog input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #334155;
+  background: rgba(15, 23, 42, 0.95);
+  color: #f8fafc;
+  border-radius: 10px;
+  padding: 0.7rem 0.9rem;
+  font: inherit;
+  font-weight: 400;
+}
+
+.immich-source-search {
+  display: block;
+  margin: 0.75rem 0;
+}
+
+.immich-source-albums {
+  display: grid;
+  gap: 0.4rem;
+  max-height: min(45vh, 420px);
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.immich-source-option {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  width: 100%;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.6);
+  color: #f8fafc;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.immich-source-option:hover,
+.immich-source-option:focus-visible {
+  border-color: #60a5fa;
+  background: rgba(59, 130, 246, 0.18);
+}
+
+.immich-source-option strong {
+  overflow-wrap: anywhere;
+}
+
+.immich-source-option span {
+  flex: none;
+  color: #94a3b8;
+  font-size: 0.85rem;
+}
+
+.immich-source-hint {
+  margin: 0;
+  font-size: 0.85rem;
+  opacity: 0.85;
+}
+
+.immich-source-error {
+  color: #fca5a5;
+}
+
+.immich-source-change {
+  margin-right: auto;
+}

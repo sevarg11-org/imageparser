@@ -1,0 +1,49 @@
+.ai-settings-dialog {
+  width: min(560px, calc(100vw - 2rem));
+}
+
+.ai-settings-body label {
+  display: grid;
+  gap: 0.35rem;
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+/* Matches the app's metadata and Immich panel fields. */
+.ai-settings-body input,
+.ai-settings-body select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #334155;
+  background: rgba(15, 23, 42, 0.95);
+  color: #f8fafc;
+  border-radius: 10px;
+  padding: 0.7rem 0.9rem;
+  font: inherit;
+  font-weight: 400;
+}
+
+.ai-settings-body input::placeholder {
+  color: #64748b;
+}
+
+.ai-settings-model {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 0.5rem;
+}
+
+.ai-settings-status {
+  font-size: 0.9rem;
+  color: #86efac;
+}
+
+.ai-settings-status.error {
+  color: #fca5a5;
+}
+
+.ai-settings-hint {
+  font-size: 0.85rem;
+  opacity: 0.85;
+}

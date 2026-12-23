@@ -40,6 +40,8 @@ type ThumbnailGridProps = {
   onRotate: (id: string, delta: number) => void;
   /** False while rotating is unavailable, such as during an upload. */
   canRotate: boolean;
+  /** False for photos that are never rotated here, such as those in Immich. */
+  showsRotation?: boolean;
   /** The IDs of the cells chosen for a bulk action. */
   selectedIds: ReadonlySet<string>;
   onToggleSelect: (id: string) => void;
@@ -144,6 +146,7 @@ type ThumbnailCellProps = {
   onOpen: (id: string) => void;
   onRotate: (id: string, delta: number) => void;
   canRotate: boolean;
+  showsRotation: boolean;
   isSelected: boolean;
   onToggleSelect: (id: string) => void;
 };
@@ -156,6 +159,7 @@ const ThumbnailCell = memo(function ThumbnailCell({
   onOpen,
   onRotate,
   canRotate,
+  showsRotation,
   isSelected,
   onToggleSelect,
 }: ThumbnailCellProps) {
@@ -231,11 +235,14 @@ const ThumbnailCell = memo(function ThumbnailCell({
           >
             {formatGridDate(cell.date)}
           </span>
-          {cell.isPaired || cell.doNotUpload || cell.isUnprocessed ? (
+          {cell.isPaired ||
+          cell.stackCount ||
+          cell.doNotUpload ||
+          cell.isUnprocessed ? (
             <span className="thumbnail-badges">
-              {cell.isPaired ? (
+              {cell.isPaired || cell.stackCount ? (
                 <span className="thumbnail-badge thumbnail-badge--paired">
-                  Paired
+                  {cell.stackCount ? `Stack of ${cell.stackCount}` : "Paired"}
                 </span>
               ) : null}
               {cell.doNotUpload ? (
@@ -260,7 +267,7 @@ const ThumbnailCell = memo(function ThumbnailCell({
         checked={isSelected}
         onChange={() => onToggleSelect(id)}
       />
-      {canRotateGridCell(cell) ? (
+      {showsRotation && canRotateGridCell(cell) ? (
         <>
           <button
             type="button"
@@ -299,6 +306,7 @@ export const ThumbnailGrid = ({
   onOpen,
   onRotate,
   canRotate,
+  showsRotation = true,
   selectedIds,
   onToggleSelect,
 }: ThumbnailGridProps) => {
@@ -377,6 +385,7 @@ export const ThumbnailGrid = ({
           onOpen={onOpen}
           onRotate={onRotate}
           canRotate={canRotate}
+          showsRotation={showsRotation}
           isSelected={selectedIds.has(cell.id)}
           onToggleSelect={onToggleSelect}
         />
