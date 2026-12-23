@@ -21,9 +21,10 @@ Image Parser is a desktop and web application for reviewing paired images (A/B s
   server or API key. Try it on a copy of a folder first. H.264 is the default because every browser plays it and
   Immich, with its default transcoding settings, plays it as uploaded. H.265 files are smaller, but browsers
   without H.265 support (such as Brave on some computers) play only their sound, and Immich stores an extra H.264 copy of each for playback.
-- **AI Descriptions, Tags and Places (optional)**: In Review, **Generate description** fills the Description field
-  using a vision model on your own computer or network ([LM Studio](https://lmstudio.ai) 0.4.0+ or
-  [Ollama](https://ollama.com)), and suggests existing tags and, when the model is confident, a location. The browser
+- **AI Descriptions, Tags and Places (optional)**: In Review, the robot button fills the Description field using a
+  vision model on your own computer or network ([LM Studio](https://lmstudio.ai) 0.4.0+ or
+  [Ollama](https://ollama.com)), and the tag button suggests existing tags and, when the model is confident, a
+  location. The browser
   sends the photo (and its back, for any handwritten notes) straight to that server; nothing goes through the Image
   Parser server. See [AI descriptions](#ai-descriptions).
 - **Image Rotation**: Apply rotation corrections to both file metadata and pixel data where supported.
@@ -352,13 +353,16 @@ Access at `http://localhost:8080`.
 
 ## AI Descriptions
 
-**Generate description** (under the Description field in Review) asks a vision model to describe the selected
-photo. The text goes into the Description field, where you can edit it, and is saved like typed text. If the photo
+Two buttons beside the Description field in Review ask a vision model about the selected photo. Each runs on its
+own, so you can get tags and a location without touching the description, or the reverse. Clicking a running
+button cancels it.
+
+**Generate description** (the robot) asks the model to describe the photo. The text goes into the Description field, where you can edit it, and is saved like typed text. If the photo
 already has a description, it is sent to the model as facts to keep (names, places, events), and the improved text
 replaces it. A scanned back (`_b`) is sent as a second image, so notes written on it can be used.
 
-The same request also returns suggestions, shown under the fields with buttons to accept them; nothing is applied
-until you click:
+**Suggest tags and location** (the tag) leaves the description alone; the existing description is only sent as
+context. Its suggestions are shown under the fields with buttons to accept them; nothing is applied until you click:
 
 - **Tags**: the model is given the existing tags (Immich tags first, then recent sidecar tags) and may only pick from
   them. Its answer is matched back to those tags (a full path, or a unique last segment, so `Dog` finds `Pets/Dog`),
@@ -371,7 +375,7 @@ until you click:
   match.
 
 Everything runs in the browser: the page loads the preview, converts it to JPEG, and calls the model server's
-OpenAI-compatible `/v1/chat/completions` directly. The server address is set with the ⚙ button and saved in that
+OpenAI-compatible `/v1/chat/completions` directly. The server address is set with the gear button (**AI settings**) and saved in that
 browser only, so each user can point at the model on their own computer.
 
 Setup:

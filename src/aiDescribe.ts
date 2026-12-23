@@ -47,20 +47,31 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   model: "",
 };
 
-const SYSTEM_PROMPT =
-  "You catalogue photos for a personal photo library. Reply with one JSON object and nothing else:\n" +
-  '{"description": string, "tags": string[], "location": null | {"name": string, ' +
-  '"confidence": "high" | "medium" | "low", "evidence": string}}\n\n' +
-  "description: the visible content of the photo in 1-3 concise, factual sentences: the main subjects, what " +
-  "they are doing, the setting, and notable details. Do not speculate about things you cannot see, and do " +
-  "not start with phrases like 'This image shows'.\n" +
-  "tags: up to 8 tags copied exactly from the list of allowed tags, and only tags the photo (or the notes " +
-  "and description you are given) clearly supports. Never invent tags. Use [] when none fit or no list is " +
-  "given.\n" +
-  "location: the specific place the photo was taken (landmark, venue, town or city, with its country), " +
-  "only when it can be identified: a recognizable landmark, readable signs or text, or a place named in " +
-  "the notes or description. evidence says what identifies it. Use null when the place cannot be " +
-  "identified; a guess from general scenery (a beach, a forest, a city street) is not a location.";
+/**
+ * What one request asks for: the description alone, or tag and location suggestions alone (which leave the
+ * description untouched). Keeping them apart lets the user run either, and keeps each request small.
+ */
+export type AiTask = "description" | "suggestions";
+
+const SYSTEM_PROMPTS: Record<AiTask, string> = {
+  description:
+    "You write descriptions for a personal photo library. Reply with one JSON object and nothing else:\n" +
+    '{"description": string}\n\n' +
+    "description: the visible content of the photo in 1-3 concise, factual sentences: the main subjects, " +
+    "what they are doing, the setting, and notable details. Do not speculate about things you cannot see, " +
+    "and do not start with phrases like 'This image shows'.",
+  suggestions:
+    "You tag photos for a personal photo library. Reply with one JSON object and nothing else:\n" +
+    '{"tags": string[], "location": null | {"name": string, "confidence": "high" | "medium" | "low", ' +
+    '"evidence": string}}\n\n' +
+    "tags: up to 8 tags copied exactly from the list of allowed tags, and only tags the photo (or the notes " +
+    "and description you are given) clearly supports. Never invent tags. Use [] when none fit or no list " +
+    "is given.\n" +
+    "location: the specific place the photo was taken (landmark, venue, town or city, with its country), " +
+    "only when it can be identified: a recognizable landmark, readable signs or text, or a place named in " +
+    "the notes or description. evidence says what identifies it. Use null when the place cannot be " +
+    "identified; a guess from general scenery (a beach, a forest, a city street) is not a location.",
+};
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
 
@@ -125,22 +136,32 @@ export const buildUserPrompt = (
   existing: string | null | undefined,
   hasBackImage: boolean,
   allowedTags: string[] = [],
+  task: AiTask = "description",
 ): string => {
-  let text = hasBackImage
-    ? "Catalogue this photo. The first image is the front of the photo. The second image is the back of " +
-      "the printed photo; use any handwritten or printed notes on it (names, places, dates) as context, " +
-      "but describe the front."
-    : "Catalogue this photo.";
+  let text =
+    task === "description"
+      ? "Describe this photo."
+      : "Suggest tags and a location for this photo.";
+  if (hasBackImage) {
+    text +=
+      " The first image is the front of the photo. The second image is the back of the printed photo; " +
+      "use any handwritten or printed notes on it (names, places, dates) as context about the front.";
+  }
   const trimmed = existing?.trim();
   if (trimmed) {
     text +=
       `\n\nThe owner's existing description is: \u00ab${trimmed}\u00bb\n` +
       "Treat it as accurate context (names of people, places, events, dates) that may not be visible in " +
-      "the image, and include its facts in an improved description.";
+      "the image" +
+      (task === "description"
+        ? ", and include its facts in an improved description."
+        : ".");
   }
-  text += allowedTags.length
-    ? `\n\nAllowed tags (one per line):\n${allowedTags.join("\n")}`
-    : "\n\nNo tag list is available, so return an empty tags array.";
+  if (task === "suggestions") {
+    text += allowedTags.length
+      ? `\n\nAllowed tags (one per line):\n${allowedTags.join("\n")}`
+      : "\n\nNo tag list is available, so return an empty tags array.";
+  }
   return text;
 };
 
@@ -248,6 +269,7 @@ export const acceptLocation = (value: unknown): AiLocationSuggestion | null => {
 };
 
 export type AiAnalysis = {
+  /** The new description; empty for a suggestions request. */
   description: string;
   /** Known tags only, never on the photo already. */
   tags: string[];
@@ -275,22 +297,31 @@ const extractJsonObject = (text: string): Record<string, unknown> | null => {
 };
 
 /**
- * Reads the model's reply. A reply that is not the requested JSON is used as a plain description, with no tag
- * or location suggestions.
+ * Reads the model's reply for the task. For a description, a reply that is not the requested JSON is used as
+ * plain text; for suggestions, it yields none.
  */
 export const parseAnalysis = (
   content: string,
   knownTags: string[],
   selectedTags: string[] = [],
+  task: AiTask = "description",
 ): AiAnalysis => {
   const json = extractJsonObject(content);
-  if (!json || typeof json.description !== "string") {
-    return { description: cleanDescription(content), tags: [], location: null };
+  if (task === "description") {
+    return {
+      description: cleanDescription(
+        json && typeof json.description === "string"
+          ? json.description
+          : content,
+      ),
+      tags: [],
+      location: null,
+    };
   }
   return {
-    description: cleanDescription(json.description),
-    tags: matchKnownTags(json.tags, knownTags, selectedTags),
-    location: acceptLocation(json.location),
+    description: "",
+    tags: json ? matchKnownTags(json.tags, knownTags, selectedTags) : [],
+    location: json ? acceptLocation(json.location) : null,
   };
 };
 
@@ -361,31 +392,38 @@ export const matchLmStudioModel = (
   return loose.length === 1 ? loose[0] : null;
 };
 
-/** JSON schema for the reply, for servers that support structured output. */
-const ANALYSIS_SCHEMA = {
-  type: "object",
-  properties: {
-    description: { type: "string" },
-    tags: { type: "array", items: { type: "string" } },
-    location: {
-      anyOf: [
-        { type: "null" },
-        {
-          type: "object",
-          properties: {
-            name: { type: "string" },
-            confidence: { type: "string", enum: ["high", "medium", "low"] },
-            evidence: { type: "string" },
-          },
-          required: ["name", "confidence", "evidence"],
-        },
-      ],
-    },
+/** JSON schemas for the replies, for servers that support structured output. */
+const RESPONSE_SCHEMAS: Record<AiTask, object> = {
+  description: {
+    type: "object",
+    properties: { description: { type: "string" } },
+    required: ["description"],
   },
-  required: ["description", "tags", "location"],
+  suggestions: {
+    type: "object",
+    properties: {
+      tags: { type: "array", items: { type: "string" } },
+      location: {
+        anyOf: [
+          { type: "null" },
+          {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              confidence: { type: "string", enum: ["high", "medium", "low"] },
+              evidence: { type: "string" },
+            },
+            required: ["name", "confidence", "evidence"],
+          },
+        ],
+      },
+    },
+    required: ["tags", "location"],
+  },
 };
 
 export type ChatRequestOptions = {
+  task?: AiTask;
   existing?: string | null;
   allowedTags?: string[];
   /** Ask the server to constrain the reply to the JSON schema. */
@@ -395,7 +433,12 @@ export type ChatRequestOptions = {
 export const buildChatRequest = (
   model: string,
   imageDataUrls: string[],
-  { existing, allowedTags = [], structured = true }: ChatRequestOptions = {},
+  {
+    task = "description",
+    existing,
+    allowedTags = [],
+    structured = true,
+  }: ChatRequestOptions = {},
 ) => ({
   model,
   temperature: 0.2,
@@ -405,15 +448,15 @@ export const buildChatRequest = (
         response_format: {
           type: "json_schema",
           json_schema: {
-            name: "photo_catalogue",
+            name: task === "description" ? "photo_description" : "photo_tags",
             strict: true,
-            schema: ANALYSIS_SCHEMA,
+            schema: RESPONSE_SCHEMAS[task],
           },
         },
       }
     : {}),
   messages: [
-    { role: "system", content: SYSTEM_PROMPT },
+    { role: "system", content: SYSTEM_PROMPTS[task] },
     {
       role: "user",
       content: [
@@ -423,6 +466,7 @@ export const buildChatRequest = (
             existing,
             imageDataUrls.length > 1,
             allowedTags,
+            task,
           ),
         },
         ...imageDataUrls.map((url) => ({
@@ -629,6 +673,8 @@ export const ensureLmStudioModelLoaded = async (
 
 export type AnalyzeRequest = {
   settings: AiSettings;
+  /** The description alone (default), or tag and location suggestions alone. */
+  task?: AiTask;
   /** JPEG or PNG data URLs: the front of the photo first, then (optionally) its back. */
   imageDataUrls: string[];
   existingDescription?: string | null;
@@ -644,11 +690,12 @@ export type AnalyzeRequest = {
 };
 
 /**
- * Asks the user's model server to catalogue the photo: a description, tags chosen from the known tags, and a
- * location when the model is confident. Servers that reject structured output are asked again without it.
+ * Asks the user's model server about the photo: either a description, or tags chosen from the known tags and
+ * a location when the model is confident. Servers that reject structured output are asked again without it.
  */
 export const analyzeImage = async ({
   settings,
+  task = "description",
   imageDataUrls,
   existingDescription,
   knownTags = [],
@@ -672,8 +719,13 @@ export const analyzeImage = async ({
     onStatus?.("Checking the model…");
     model = await ensureLmStudioModelLoaded(context, signal);
   }
-  onStatus?.("Describing the photo…");
-  const allowedTags = selectTagsForPrompt(knownTags, selectedTags);
+  onStatus?.(
+    task === "description"
+      ? "Describing the photo…"
+      : "Finding tags and a location…",
+  );
+  const allowedTags =
+    task === "suggestions" ? selectTagsForPrompt(knownTags, selectedTags) : [];
   const send = (structured: boolean) =>
     call(
       context,
@@ -683,6 +735,7 @@ export const analyzeImage = async ({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
           buildChatRequest(model, imageDataUrls, {
+            task,
             existing: existingDescription,
             allowedTags,
             structured,
@@ -715,11 +768,11 @@ export const analyzeImage = async ({
       ? (body as { choices?: { message?: { content?: unknown } }[] })
           .choices?.[0]?.message?.content
       : undefined;
-  const analysis =
-    typeof content === "string"
-      ? parseAnalysis(content, knownTags, selectedTags)
-      : null;
-  if (!analysis?.description) {
+  if (typeof content !== "string") {
+    throw new AiDescribeError("The model returned an empty reply.");
+  }
+  const analysis = parseAnalysis(content, knownTags, selectedTags, task);
+  if (task === "description" && !analysis.description) {
     throw new AiDescribeError("The model returned an empty description.");
   }
   return analysis;

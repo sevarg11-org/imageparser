@@ -59,6 +59,7 @@ import {
   saveAiSettings,
   type AiLocationSuggestion,
   type AiSettings,
+  type AiTask,
 } from "./aiDescribe";
 import AlbumCombobox from "./AlbumCombobox";
 import LocationPicker from "./LocationPicker";
@@ -1139,18 +1140,24 @@ function App() {
   const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
   const [aiGeneration, setAiGeneration] = useState<{
     pairId: string;
+    task: AiTask;
     status: string;
   } | null>(null);
-  // An AI error is kept with the photo it was about, and shown only while that photo is selected.
-  const [aiDescribeErrorState, setAiDescribeErrorState] = useState<{
+  // An AI error or notice is kept with the photo it was about, and shown only while that photo is selected.
+  const [aiMessageState, setAiMessageState] = useState<{
     pairId: string | null;
     message: string;
+    kind: "error" | "info";
   } | null>(null);
-  const setAiDescribeError = (message: string | null, pairId?: string) =>
-    setAiDescribeErrorState(
+  const setAiDescribeError = (
+    message: string | null,
+    pairId?: string,
+    kind: "error" | "info" = "error",
+  ) =>
+    setAiMessageState(
       message === null
         ? null
-        : { pairId: pairId ?? selectedPairIdRef.current, message },
+        : { pairId: pairId ?? selectedPairIdRef.current, message, kind },
     );
   const aiAbortRef = useRef<AbortController | null>(null);
   // Tags and a place the AI suggested for one photo; nothing is applied until the user accepts it.
@@ -1240,11 +1247,11 @@ function App() {
       ? { ...aiSuggestions, tags, location }
       : null;
   })();
-  const aiDescribeError =
-    aiDescribeErrorState &&
-    (aiDescribeErrorState.pairId === null ||
-      aiDescribeErrorState.pairId === selectedPair?.id)
-      ? aiDescribeErrorState.message
+  const aiMessage =
+    aiMessageState &&
+    (aiMessageState.pairId === null ||
+      aiMessageState.pairId === selectedPair?.id)
+      ? aiMessageState
       : null;
   // The live photo whose video is shown instead of its still; moving to another item shows its still again.
   const [liveVideoPairId, setLiveVideoPairId] = useState<string | null>(null);
@@ -2348,14 +2355,17 @@ function App() {
   };
 
   /**
-   * Generates a description for the selected photo with the user's own vision model and puts it in the
-   * Description field, where it can be edited and is saved like typed text. The existing description is
-   * sent as context, and the back of the photo (if any) is sent too, for notes written on it. The model also
-   * suggests tags, limited to tags that already exist, and a location when it is confident; those are shown
-   * as suggestions to accept. The AI runs entirely in the browser: the photo goes from the page straight to
-   * the model server. Only a suggested place name is looked up with the app's place search.
+   * Runs one AI task on the selected photo with the user's own vision model. The back of the photo (if any)
+   * is sent too, for notes written on it, and the existing description is sent as context.
+   * - "description" puts a new description in the Description field, where it can be edited and is saved
+   *   like typed text. Tags and location are left alone.
+   * - "suggestions" suggests tags, limited to tags that already exist, and a location when the model is
+   *   confident, for the user to accept. The description is left alone.
+   * The AI runs entirely in the browser: the photo goes from the page straight to the model server. Only a
+   * suggested place name is looked up with the app's place search. Clicking while a task runs cancels it.
+   * @param task - Which task to run.
    */
-  const handleGenerateDescription = async () => {
+  const handleAiTask = async (task: AiTask) => {
     const pair = selectedPair;
     if (!pair || pair.mediaType === "video") {
       return;
@@ -2372,10 +2382,12 @@ function App() {
     const controller = new AbortController();
     aiAbortRef.current = controller;
     setAiDescribeError(null);
-    setAiSuggestions((current) =>
-      current?.pairId === pair.id ? null : current,
-    );
-    setAiGeneration({ pairId: pair.id, status: "Preparing the photo…" });
+    if (task === "suggestions") {
+      setAiSuggestions((current) =>
+        current?.pairId === pair.id ? null : current,
+      );
+    }
+    setAiGeneration({ pairId: pair.id, task, status: "Preparing the photo…" });
     const updateStatus = (status: string) =>
       setAiGeneration((current) =>
         current?.pairId === pair.id ? { ...current, status } : current,
@@ -2400,6 +2412,7 @@ function App() {
       );
       const analysis = await analyzeImage({
         settings: aiSettings,
+        task,
         imageDataUrls,
         existingDescription: metadata.description,
         knownTags: mergeTagSources(immichTags, recentTags),
@@ -2407,11 +2420,14 @@ function App() {
         signal: controller.signal,
         onStatus: updateStatus,
       });
-      // Only fill the field if the same photo is still shown.
+      // Only use the answer if the same photo is still shown.
       if (selectedPairIdRef.current !== pair.id) {
         return;
       }
-      updateFormField("description", analysis.description);
+      if (task === "description") {
+        updateFormField("description", analysis.description);
+        return;
+      }
 
       // A place is only suggested when the photo has none yet and the place search can find it.
       let location: NonNullable<typeof aiSuggestions>["location"] = null;
@@ -2422,18 +2438,24 @@ function App() {
           .catch(() => []);
         location = { suggestion: analysis.location, place: places[0] ?? null };
       }
-      if (
-        selectedPairIdRef.current === pair.id &&
-        (analysis.tags.length || location)
-      ) {
+      if (selectedPairIdRef.current !== pair.id) {
+        return;
+      }
+      if (analysis.tags.length || location) {
         setAiSuggestions({ pairId: pair.id, tags: analysis.tags, location });
+      } else {
+        setAiDescribeError(
+          "No existing tags fit this photo, and the model could not identify the place with confidence.",
+          pair.id,
+          "info",
+        );
       }
     } catch (error) {
       if (selectedPairIdRef.current === pair.id) {
         setAiDescribeError(
           error instanceof AiDescribeError
             ? error.message
-            : `Could not generate a description: ${
+            : `The AI request failed: ${
                 error instanceof Error ? error.message : String(error)
               }`,
           pair.id,
@@ -4011,47 +4033,111 @@ function App() {
                   </label>
 
                   {!isSelectedVideo ? (
-                    <div className="ai-describe">
-                      <div className="ai-describe-actions">
-                        <button
-                          type="button"
-                          className="secondary-button ai-describe-button"
-                          onClick={() => void handleGenerateDescription()}
-                          disabled={
-                            isPersistingRotation ||
-                            isUploading ||
-                            (aiGeneration !== null &&
-                              aiGeneration.pairId !== selectedPair?.id)
-                          }
-                          title={
-                            isAiConfigured(aiSettings)
-                              ? `Describe this photo with ${aiSettings.model}`
-                              : "Set up an AI server to generate descriptions"
-                          }
+                    <div
+                      className="ai-describe"
+                      role="group"
+                      aria-label="AI assistant"
+                    >
+                      {(
+                        [
+                          ["description", "Generate description"],
+                          ["suggestions", "Suggest tags and location"],
+                        ] as const
+                      ).map(([task, label]) => {
+                        const isRunning = aiGeneration?.task === task;
+                        return (
+                          <button
+                            key={task}
+                            type="button"
+                            className="secondary-button ai-icon-button"
+                            onClick={() => void handleAiTask(task)}
+                            disabled={
+                              isPersistingRotation ||
+                              isUploading ||
+                              (aiGeneration !== null &&
+                                (!isRunning ||
+                                  aiGeneration.pairId !== selectedPair?.id))
+                            }
+                            aria-label={isRunning ? `Cancel: ${label}` : label}
+                            title={
+                              isRunning
+                                ? "Cancel"
+                                : isAiConfigured(aiSettings)
+                                  ? `${label} (${aiSettings.model})`
+                                  : `${label}: set up an AI server first`
+                            }
+                          >
+                            <svg
+                              className="ai-icon"
+                              viewBox="0 0 24 24"
+                              aria-hidden="true"
+                            >
+                              {isRunning ? (
+                                <rect
+                                  x="7"
+                                  y="7"
+                                  width="10"
+                                  height="10"
+                                  rx="1.5"
+                                />
+                              ) : task === "description" ? (
+                                <>
+                                  <rect
+                                    x="4"
+                                    y="8"
+                                    width="16"
+                                    height="12"
+                                    rx="3"
+                                  />
+                                  <path d="M12 8V4.5M2 13v3M22 13v3M9.5 16.5h5" />
+                                  <circle cx="12" cy="3.5" r="1" />
+                                  <circle cx="9" cy="12.5" r="1" />
+                                  <circle cx="15" cy="12.5" r="1" />
+                                </>
+                              ) : (
+                                <>
+                                  <path d="M3 4v6.6a2 2 0 0 0 .6 1.4l8.4 8.4a2 2 0 0 0 2.8 0l5.6-5.6a2 2 0 0 0 0-2.8L12 3.6a2 2 0 0 0-1.4-.6H4a1 1 0 0 0-1 1z" />
+                                  <circle cx="7.5" cy="7.5" r="1.25" />
+                                </>
+                              )}
+                            </svg>
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className="secondary-button ai-icon-button"
+                        onClick={() => setIsAiSettingsOpen(true)}
+                        aria-label="AI settings"
+                        title="AI settings"
+                      >
+                        <svg
+                          className="ai-icon"
+                          viewBox="0 0 24 24"
+                          aria-hidden="true"
                         >
-                          {aiGeneration ? "Cancel" : "Generate description"}
-                        </button>
-                        <button
-                          type="button"
-                          className="secondary-button ai-settings-button"
-                          onClick={() => setIsAiSettingsOpen(true)}
-                          aria-label="AI description settings"
-                          title="AI description settings"
-                        >
-                          <span aria-hidden="true">⚙</span>
-                        </button>
-                      </div>
-                      {aiGeneration ? (
-                        <span className="ai-describe-status" role="status">
-                          {aiGeneration.status}
-                        </span>
-                      ) : null}
-                      {aiDescribeError ? (
-                        <span className="ai-describe-error" role="alert">
-                          {aiDescribeError}
-                        </span>
-                      ) : null}
+                          <circle cx="12" cy="12" r="3" />
+                          <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" />
+                        </svg>
+                      </button>
                     </div>
+                  ) : null}
+
+                  {!isSelectedVideo && (aiGeneration || aiMessage) ? (
+                    <p
+                      className={`ai-describe-message${
+                        !aiGeneration && aiMessage?.kind === "error"
+                          ? " error"
+                          : ""
+                      }`}
+                      role={
+                        !aiGeneration && aiMessage?.kind === "error"
+                          ? "alert"
+                          : "status"
+                      }
+                    >
+                      {aiGeneration ? aiGeneration.status : aiMessage?.message}
+                    </p>
                   ) : null}
 
                   {visibleAiSuggestions ? (

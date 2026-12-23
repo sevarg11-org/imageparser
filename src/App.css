@@ -546,8 +546,9 @@
 
 .metadata-grid {
   display: grid;
+  /* Date, Description, AI buttons, Additional Details toggle, Do not upload. */
   grid-template-columns:
-    minmax(170px, 210px) minmax(280px, 1.3fr) minmax(280px, 1fr)
+    minmax(170px, 210px) minmax(260px, 1.3fr) auto minmax(200px, 1fr)
     auto;
   gap: 14px;
   /* Top-aligned, so the fields stay in line while the description grows downward. */
@@ -556,8 +557,15 @@
 
 /* Unlabeled controls in the row start level with the first line of the labeled fields. */
 .metadata-grid > .ai-describe,
+.metadata-grid > .metadata-details-toggle,
 .metadata-grid > .do-not-upload {
-  padding-top: calc(1lh + 8px);
+  margin-top: calc(1lh + 8px);
+}
+
+/* Kept in the first row whatever the AI status line and suggestions add below it. */
+.metadata-grid > .metadata-details-toggle {
+  grid-row: 1;
+  grid-column: 4;
 }
 
 .metadata-panel label {
@@ -684,7 +692,6 @@
 /* The second row of the metadata grid: Tags on one half, Location on the other. */
 .additional-details {
   grid-column: 1 / -1;
-  grid-row: 2;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
@@ -873,7 +880,7 @@
 /* Pinned to the first row so an expanded Tags panel cannot push it down. */
 .do-not-upload {
   grid-row: 1;
-  grid-column: 4;
+  grid-column: 5;
 }
 
 .do-not-upload-toggle {
@@ -1053,9 +1060,16 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .do-not-upload {
+  .do-not-upload,
+  .metadata-grid > .metadata-details-toggle {
     grid-row: auto;
     grid-column: auto;
+  }
+
+  .metadata-grid > .ai-describe,
+  .metadata-grid > .metadata-details-toggle,
+  .metadata-grid > .do-not-upload {
+    margin-top: 0;
   }
 
   .additional-details {
@@ -1198,35 +1212,41 @@
   overflow-wrap: anywhere;
 }
 
-/* AI description: Generate button, settings button, and its status line under the Description field. */
+/* AI assistant: icon buttons (describe, suggest tags and location, settings) and their status line. */
 .ai-describe {
-  display: grid;
-  gap: 6px;
-}
-
-.ai-describe-actions {
   display: flex;
   gap: 8px;
 }
 
-.ai-describe-button {
-  flex: 1 1 auto;
+.ai-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 3.125rem;
+  padding: 0 12px;
 }
 
-.ai-settings-button {
-  flex: 0 0 auto;
-  padding-inline: 12px;
+.ai-icon {
+  width: 1.3rem;
+  height: 1.3rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
-.ai-describe-status {
+.ai-describe-message {
+  grid-column: 1 / -1;
+  margin: -4px 0 0;
   font-size: 0.85rem;
   color: #bfdbfe;
+  overflow-wrap: anywhere;
 }
 
-.ai-describe-error {
-  font-size: 0.85rem;
+.ai-describe-message.error {
   color: #fca5a5;
-  overflow-wrap: anywhere;
 }
 
 /* AI suggestions: tags and a place to accept, on their own row under the metadata fields. */

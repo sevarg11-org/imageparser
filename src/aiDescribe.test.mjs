@@ -103,14 +103,35 @@ test("cleanDescription removes reasoning, labels and quotes", () => {
 });
 
 test("buildUserPrompt adds existing description, back-of-photo notes and tags", () => {
-  assert.doesNotMatch(buildUserPrompt("  ", false), /existing description/);
-  assert.match(buildUserPrompt("  ", false), /empty tags array/);
+  assert.equal(buildUserPrompt("  ", false), "Describe this photo.");
   assert.match(
-    buildUserPrompt(null, false, ["Beach", "Pets/Dog"]),
+    buildUserPrompt("Grandma in Paris", false),
+    /Grandma in Paris.*improved description/s,
+  );
+  assert.match(buildUserPrompt(null, true), /back of the printed photo/);
+  // A description request never carries the tag list.
+  assert.doesNotMatch(
+    buildUserPrompt(null, false, ["Beach"], "description"),
+    /Allowed tags/,
+  );
+
+  assert.match(
+    buildUserPrompt(null, false, [], "suggestions"),
+    /empty tags array/,
+  );
+  const suggestions = buildUserPrompt(
+    "Grandma in Paris",
+    false,
+    ["Beach", "Pets/Dog"],
+    "suggestions",
+  );
+  assert.match(suggestions, /^Suggest tags and a location/);
+  assert.match(suggestions, /Grandma in Paris/);
+  assert.doesNotMatch(suggestions, /improved description/);
+  assert.match(
+    suggestions,
     /Allowed tags \(one per line\):\nBeach\nPets\/Dog$/,
   );
-  assert.match(buildUserPrompt("Grandma in Paris", false), /Grandma in Paris/);
-  assert.match(buildUserPrompt(null, true), /back of the printed photo/);
 });
 
 test("buildChatRequest sends every image after the prompt", () => {
@@ -181,11 +202,21 @@ test("parseAnalysis reads JSON, even wrapped, and falls back to plain text", () 
   })}\n\`\`\``;
   assert.deepEqual(parseAnalysis(reply, ["Beach"]), {
     description: "Two kids on a beach.",
+    tags: [],
+    location: null,
+  });
+  assert.deepEqual(parseAnalysis(reply, ["Beach"], [], "suggestions"), {
+    description: "",
     tags: ["Beach"],
     location: null,
   });
   assert.deepEqual(parseAnalysis('"Just text."', ["Beach"]), {
     description: "Just text.",
+    tags: [],
+    location: null,
+  });
+  assert.deepEqual(parseAnalysis("Just text.", ["Beach"], [], "suggestions"), {
+    description: "",
     tags: [],
     location: null,
   });
@@ -202,7 +233,7 @@ test("matchLmStudioModel accepts keys, instance ids and short names", () => {
   assert.equal(matchLmStudioModel(models, "nope"), null);
 });
 
-test("analyzeImage loads an unloaded LM Studio model, then describes", async () => {
+test("analyzeImage loads an unloaded LM Studio model, then suggests tags and a place", async () => {
   let loaded = false;
   const server = fakeServer({
     "GET /api/v1/models": () =>
@@ -226,7 +257,6 @@ test("analyzeImage loads an unloaded LM Studio model, then describes", async () 
           {
             message: {
               content: JSON.stringify({
-                description: "A dog on a beach.",
                 tags: ["Pets/Dog", "Beach", "Ocean"],
                 location: {
                   name: "Cannon Beach, Oregon, USA",
@@ -242,6 +272,7 @@ test("analyzeImage loads an unloaded LM Studio model, then describes", async () 
   const statuses = [];
   const analysis = await analyzeImage({
     settings: lmSettings,
+    task: "suggestions",
     imageDataUrls: [image],
     existingDescription: "Rex at the coast",
     knownTags: ["Beach", "Pets/Dog", "Family"],
@@ -251,7 +282,7 @@ test("analyzeImage loads an unloaded LM Studio model, then describes", async () 
     onStatus: (status) => statuses.push(status),
   });
   assert.deepEqual(analysis, {
-    description: "A dog on a beach.",
+    description: "",
     tags: ["Pets/Dog"],
     location: {
       name: "Cannon Beach, Oregon, USA",
@@ -268,15 +299,30 @@ test("analyzeImage loads an unloaded LM Studio model, then describes", async () 
   assert.match(chat.body.messages[1].content[0].text, /Rex at the coast/);
   // The tag already on the photo is not offered to the model.
   assert.match(chat.body.messages[1].content[0].text, /:\nPets\/Dog\nFamily$/);
+  assert.equal(chat.body.response_format.json_schema.name, "photo_tags");
+  assert.match(chat.body.messages[0].content, /tags: up to 8 tags/);
   assert.equal(statuses.length, 2);
 
-  // Already loaded: no second load request.
-  await analyzeImage({
+  // Already loaded: no second load request. A description request sends no tag list and ignores tags in
+  // the reply.
+  const described = await analyzeImage({
     settings: lmSettings,
     imageDataUrls: [image],
+    knownTags: ["Beach", "Pets/Dog"],
     fetchFn: server.fetchFn,
   });
   assert.equal(server.calls.filter((c) => c.url.endsWith("/load")).length, 1);
+  const describeCall = server.calls.at(-1);
+  assert.doesNotMatch(
+    describeCall.body.messages[1].content[0].text,
+    /Allowed tags/,
+  );
+  assert.equal(
+    describeCall.body.response_format.json_schema.name,
+    "photo_description",
+  );
+  // The fake reply has no "description", so the raw reply text is used as the description.
+  assert.deepEqual(described.tags, []);
 });
 
 test("analyzeImage works with older LM Studio and with Ollama", async () => {
